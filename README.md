@@ -1,0 +1,168 @@
+# `eucli-cli-release-protocol`
+
+Eucli CLI 通道专用发布协议工具。它持有 **全部** `eucli-cli` 通道领域规则——`eucli-cli.json` 严格白名单清单、标准三件套封装（独立 `.exe` + `<id>-v<version>-windows-x86_64.zip` + `SHA256SUMS.txt`）、离线校验（含可执行文件版本探测）、标准目录条目模板——并把发布事务委托给通用的 `eucli-release`，把仓库寻址与构建/收尾动作委托给 `eucli-run`。
+
+本工具**不包含任何 GitHub API 调用、令牌或 `gh` 逻辑**。
+
+## 角色分工
+
+| 工具 | 职责 |
+| --- | --- |
+| `eucli-run` | 与业务无关的仓库注册表与动作调度：登记目录、解析路径、执行构建与收尾动作。 |
+| `eucli-release` | 与业务无关的发布事务引擎：上传 GitHub Release 资产、按模板更新目录索引仓库、失败回滚、下架删除。 |
+| `eucli-cli-release-protocol` | CLI 通道领域层：三件套封装、离线校验（含版本探测）、构造标准目录条目，然后调用上面两个工具完成实际事务。 |
+
+各 CLI 仓库只负责编译出可执行程序（或原始压缩包），**不持有发布逻辑与凭据**。
+
+## 纯便携配置（`config.toml`）
+
+配置永远跟随可执行文件，不使用全局配置目录（无 `%APPDATA%`、无 `~/.config`）。
+
+解析优先级：
+
+1. 显式 `--config <PATH>`
+2. `<可执行文件所在目录>/config.toml`
+
+```toml
+default_target = "eucli-cli"
+# 可选；省略时按 PATH 解析（Windows 上依次探测 .exe / .cmd / .bat）
+eucli_release_bin = "eucli-release"
+eucli_run_bin = "eucli-run"
+# 可选；CLI 三件套外部输出根目录。相对路径按 config.toml 所在目录解析，
+# 省略时使用 <配置目录>/dist。最终落点为 <cli_out_dir>/<id>/v<version>。
+cli_out_dir = "cli-bundles"
+```
+
+> **源码树纯只读**：本工具所有子命令（`pack`、`verify`、`publish`、`unpublish`）均不向目标源码目录写入任何文件或目录。三件套产物默认输出到 **`<配置目录>/dist/<id>/v<version>`**（或 `<cli_out_dir>/<id>/v<version>`）。
+
+## 清单格式（`eucli-cli.json`）
+
+清单默认按以下顺序查找，也可通过 `--manifest <PATH>` 显式指定（适合单仓库同时包含 APP 与 CLI 的场景，如 `eucli-code-factory`、`eucli-deep-wiki`、`fast-window`）：
+
+1. 显式 `--manifest <PATH>`（相对 `--repo-dir` 或绝对路径）
+2. `<repo_dir>/.eucli-cli-release/eucli-cli.json`
+3. `<repo_dir>/eucli-cli.json`
+
+采用严格白名单校验，未知字段一律拒绝：
+
+```json
+{
+  "id": "eucli-recycle",
+  "name": "eucli-recycle",
+  "description": "Safe Windows command-line interface to the system Recycle Bin",
+  "versionSource": "Cargo.toml",
+  "package": {
+    "windowsExecutable": "eucli-recycle.exe",
+    "include": ["README.md", "SPEC.md"]
+  },
+  "verify": {
+    "versionArgs": ["--version"],
+    "skipVersionProbe": false
+  },
+  "build": {
+    "action": "package-cli",
+    "cleanupAction": "package-cli-cleanup"
+  }
+}
+```
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `id` | 是 | 工具标识，仅允许字母、数字、`_`、`-`。 |
+| `name` | 否 | 展示名，省略时回退为 `id`。 |
+| `description` | 是 | 工具说明，写入远程目录。 |
+| `versionSource` | 是 | 版本来源的相对路径，支持 `.json`（顶层 `version`）与 `.toml`（如 `Cargo.toml` 的 `[package].version`），要求严格 `x.y.z`。 |
+| `package.windowsExecutable` | 是 | 单段文件名，必须以 `.exe` 结尾。 |
+| `package.include` | 否 | 随可执行程序一起打入压缩包的额外文件相对路径数组（如 `README.md`）。 |
+| `verify.versionArgs` | 否 | 版本探测参数，默认 `["--version"]`（例如 Go CLI 可配 `["version"]`）。 |
+| `verify.skipVersionProbe` | 否 | 是否跳过运行程序做版本探测，默认 `false`。 |
+| `build.action` | 否 | `--build` 时默认调用的 `eucli-run` 动作名，省略时回退 `package-cli`。 |
+| `build.cleanupAction` | 否 | `--build` 结束后的默认收尾动作名，省略时回退 `package-cli-cleanup`；设为 `""` 禁用。 |
+
+## 标准三件套产出
+
+`pack` 接受编译好的 `.exe` 或包含该 `.exe` 的原始 `.zip`，输出到 `<out_root>/<id>/v<version>/`：
+
+1. `<id>-v<version>-windows-x86_64.zip`：确定性 Deflate 压缩包（含 `<windowsExecutable>` 及 `package.include` 文件，固定时间戳、路径升序）。
+2. `<windowsExecutable>`：独立可执行文件（与压缩包内二进制完全一致）。
+3. `SHA256SUMS.txt`：LF 换行、小写十六进制 SHA-256 校验清单（依次记录压缩包与独立可执行文件）。
+
+## 命令一览
+
+全局选项（对全部子命令生效）：
+
+| 选项 | 含义 |
+| --- | --- |
+| `--config <PATH>` | 显式配置路径 |
+| `--target <NAME>` | 覆盖配置里的 `default_target`（默认 `eucli-cli`） |
+| `--eucli-release-config <PATH>` | 透传给 `eucli-release --config` |
+| `--eucli-run-registry <PATH>` | 透传给 `eucli-run --registry` |
+
+### `config show [--json]` / `config set`
+
+```text
+eucli-cli-release-protocol config show [--json]
+eucli-cli-release-protocol config set [--default-target <T>] \
+    [--eucli-release-bin <P>] [--eucli-run-bin <P>] [--cli-out-dir <DIR>]
+```
+
+### `pack`
+
+```text
+eucli-cli-release-protocol pack (--repo-dir <DIR> | --repo <ID>) [--manifest <PATH>] \
+    --input <EXE_OR_ZIP> [--out-dir <DIR>] [--json]
+```
+
+### `verify`
+
+```text
+eucli-cli-release-protocol verify (--repo-dir <DIR> | --repo <ID>) [--manifest <PATH>] \
+    [--bundle-dir <DIR>] [--catalog <LOCAL_CATALOG>] [--skip-version-probe] [--json]
+```
+
+按顺序执行 5 项离线检查，首个失败即中止：
+
+1. `bundle-files`：三件套文件均存在且非空。
+2. `archive-contents`：压缩包安全解包，内含的 `<windowsExecutable>` 与独立可执行文件字节一致，且所有 `package.include` 文件与源码一致。
+3. `checksums`：`SHA256SUMS.txt` 格式正确，条目与压缩包及独立程序摘要完全匹配。
+4. `executable-version`：以 `verify.versionArgs` 运行独立可执行文件，退出码必须为 0 且输出包含精确版本号。
+5. `catalog-entry`（提供 `--catalog` 时）：核对本地 `catalog.json` 中对应条目的 `version`、`tag` 与 3 个资产的 `sha256`、`sizeBytes`。
+
+### `publish`
+
+```text
+eucli-cli-release-protocol publish (--repo-dir <DIR> | --repo <ID>) [--manifest <PATH>] \
+    [--bundle-dir <DIR>] \
+    [--build [--build-action <ACTION>] [--cleanup-action <ACTION>] [--out-dir <DIR>]] \
+    [--skip-version-probe] [--force] [--dry-run] [--json]
+```
+
+先本地封装与离线校验，全部通过后再组装统一目录条目模板并调用 `eucli-release publish` 一次上传 3 个资产：
+
+```text
+# 分步发布
+eucli-cli-release-protocol pack --repo eucli-recycle --input target\release\eucli-recycle.exe
+eucli-cli-release-protocol verify --repo eucli-recycle
+eucli-cli-release-protocol publish --repo eucli-recycle --dry-run
+eucli-cli-release-protocol publish --repo eucli-recycle
+
+# 自动构建 + 封装 + 校验 + 上传 + 收尾清理
+eucli-cli-release-protocol publish --repo eucli-code-factory --build --dry-run
+eucli-cli-release-protocol publish --repo eucli-code-factory --build
+```
+
+### `unpublish`
+
+```text
+eucli-cli-release-protocol unpublish (--id <ID> | --repo-dir <DIR> | --repo <ID>) \
+    [--manifest <PATH>] [--dry-run] [--json]
+```
+
+## 构建与验证
+
+```powershell
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo build --release
+```

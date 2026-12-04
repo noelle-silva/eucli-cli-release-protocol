@@ -1,0 +1,13 @@
+{
+  "id": "eucli-cli-release-protocol",
+  "name": "eucli-cli-release-protocol",
+  "description": "Eucli CLI 通道发布协议工具：统一三件套封装、离线校验与发布事务编排",
+  "versionSource": "Cargo.toml",
+  "package": {
+    "windowsExecutable": "eucli-cli-release-protocol.exe",
+    "include": ["README.md"]
+  },
+  "verify": {
+    "versionArgs": ["--version"]
+  }
+}

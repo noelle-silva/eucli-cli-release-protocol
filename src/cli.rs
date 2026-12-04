@@ -1,0 +1,692 @@
+//! Command-line entry point: argument parsing, subcommand dispatch and output.
+//!
+//! All domain rules live in sibling modules; repository lookup and build/cleanup
+//! execution are delegated to `eucli-run`, and remote GitHub Release + catalog
+//! transactions are delegated to `eucli-release`.
+
+use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+use clap::{ArgGroup, Args, Parser, Subcommand};
+use serde_json::Value;
+
+use crate::catalog;
+use crate::common::{self, is_safe_id};
+use crate::config::{self, CliConfig};
+use crate::error::{CliReleaseError, Result};
+use crate::manifest::{self, ManifestFacts, DEFAULT_BUILD_ACTION, DEFAULT_CLEANUP_ACTION};
+use crate::packager;
+use crate::runner::{
+    self, CliEucliReleaseClient, CliEucliRunClient, EucliReleaseClient, EucliRunClient,
+    ReleasePublishRequest, ReleaseUnpublishRequest,
+};
+use crate::verify::{self, VerifyOptions};
+
+/// Parse `args` and run the requested subcommand, returning the process exit code.
+pub fn run_from_args<I, T>(args: I) -> i32
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let cli = match Cli::try_parse_from(args) {
+        Ok(cli) => cli,
+        Err(error) => {
+            let exit_code = error.exit_code();
+            let _ = error.print();
+            return exit_code;
+        }
+    };
+    match dispatch(cli) {
+        Ok(exit_code) => exit_code,
+        Err(error) => {
+            eprintln!("错误：{error}");
+            1
+        }
+    }
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "eucli-cli-release-protocol",
+    version,
+    about = "Eucli CLI 通道发布协议工具：统一三件套封装、离线校验（含版本自检）与发布事务编排"
+)]
+struct Cli {
+    #[command(flatten)]
+    global: GlobalArgs,
+    #[command(subcommand)]
+    command: Command,
+}
+
+/// Options shared by every subcommand.
+#[derive(Debug, Args)]
+struct GlobalArgs {
+    /// 显式指定便携配置路径（默认取可执行文件同目录的 config.toml）
+    #[arg(long, global = true, value_name = "PATH")]
+    config: Option<PathBuf>,
+    /// 覆盖配置中的发布目标名（默认 eucli-cli）
+    #[arg(long, global = true, value_name = "NAME")]
+    target: Option<String>,
+    /// 透传给 eucli-release 的 --config 路径
+    #[arg(long = "eucli-release-config", global = true, value_name = "PATH")]
+    eucli_release_config: Option<PathBuf>,
+    /// 透传给 eucli-run 的 --registry 路径
+    #[arg(long = "eucli-run-registry", global = true, value_name = "PATH")]
+    eucli_run_registry: Option<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// 查看或修改便携配置
+    #[command(subcommand)]
+    Config(ConfigAction),
+    /// 把原始可执行程序或压缩包封装成标准三件套（exe + windows-x86_64.zip + SHA256SUMS.txt）
+    Pack(PackArgs),
+    /// 离线校验标准 CLI 发布三件套（含版本探测）
+    Verify(VerifyArgs),
+    /// 校验并发布标准 CLI 三件套（先离线校验，再委托 eucli-release）
+    Publish(PublishArgs),
+    /// 从 CLI 目录中下架工具
+    Unpublish(UnpublishArgs),
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigAction {
+    /// 显示当前生效的配置
+    Show(ConfigShowArgs),
+    /// 修改配置项并写回配置文件
+    Set(ConfigSetArgs),
+}
+
+#[derive(Debug, Args)]
+struct ConfigShowArgs {
+    /// 以 JSON 输出
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct ConfigSetArgs {
+    /// 设置 default_target
+    #[arg(long, value_name = "NAME")]
+    default_target: Option<String>,
+    /// 设置 eucli-release 可执行文件（传空字符串清除）
+    #[arg(long = "eucli-release-bin", value_name = "PATH")]
+    eucli_release_bin: Option<String>,
+    /// 设置 eucli-run 可执行文件（传空字符串清除）
+    #[arg(long = "eucli-run-bin", value_name = "PATH")]
+    eucli_run_bin: Option<String>,
+    /// 设置 CLI 发布产物外部输出根目录（传空字符串清除）
+    #[arg(long = "cli-out-dir", value_name = "DIR")]
+    cli_out_dir: Option<String>,
+}
+
+/// Repository addressing shared by pack / verify / publish.
+#[derive(Debug, Args)]
+#[command(group(
+    ArgGroup::new("repo_source")
+        .required(true)
+        .args(["repo_dir", "repo"])
+))]
+struct RepoSourceArgs {
+    /// 项目源码根目录
+    #[arg(long = "repo-dir", value_name = "DIR")]
+    repo_dir: Option<PathBuf>,
+    /// 在 eucli-run 中登记的仓库 id
+    #[arg(long, value_name = "ID")]
+    repo: Option<String>,
+    /// 显式指定 eucli-cli.json 路径（适合单仓库多产物，相对 repo-dir 或绝对路径）
+    #[arg(long, value_name = "PATH")]
+    manifest: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct PackArgs {
+    #[command(flatten)]
+    source: RepoSourceArgs,
+    /// 编译产出的可执行程序（.exe）或包含该可执行程序的原始压缩包（.zip）
+    #[arg(long, value_name = "EXE_OR_ZIP")]
+    input: PathBuf,
+    /// 输出目录（默认 <cli_out_dir>/<id>/v<version> 或 <配置目录>/dist/<id>/v<version>）
+    #[arg(long = "out-dir", value_name = "DIR")]
+    out_dir: Option<PathBuf>,
+    /// 以 JSON 输出
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct VerifyArgs {
+    #[command(flatten)]
+    source: RepoSourceArgs,
+    /// 待校验的标准三件套目录（默认取外部输出目录 <out_root>/<id>/v<version>）
+    #[arg(long = "bundle-dir", value_name = "DIR")]
+    bundle_dir: Option<PathBuf>,
+    /// 本地 CLI 目录 JSON，用于比对条目与资产摘要
+    #[arg(long, value_name = "LOCAL_CATALOG")]
+    catalog: Option<PathBuf>,
+    /// 跳过运行可执行文件探测版本号
+    #[arg(long = "skip-version-probe")]
+    skip_version_probe: bool,
+    /// 以 JSON 输出
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct PublishArgs {
+    #[command(flatten)]
+    source: RepoSourceArgs,
+    /// 待发布的标准三件套目录（默认取外部输出目录 <out_root>/<id>/v<version>）
+    #[arg(long = "bundle-dir", value_name = "DIR")]
+    bundle_dir: Option<PathBuf>,
+    /// 发布前先调用 eucli-run 执行构建动作并封装标准三件套（与 --bundle-dir 互斥）
+    #[arg(long, conflicts_with = "bundle_dir")]
+    build: bool,
+    /// 配合 --build 指定三件套输出目录（与 --bundle-dir 互斥）
+    #[arg(long = "out-dir", value_name = "DIR", conflicts_with = "bundle_dir")]
+    out_dir: Option<PathBuf>,
+    /// 配合 --build 使用的 eucli-run 动作名（默认取清单 build.action，否则 package-cli）
+    #[arg(
+        long = "build-action",
+        value_name = "ACTION",
+        conflicts_with = "bundle_dir"
+    )]
+    build_action: Option<String>,
+    /// 配合 --build 在发布结束后调用的 eucli-run 收尾动作名（默认取清单 build.cleanupAction，否则 package-cli-cleanup；传空串禁用）
+    #[arg(
+        long = "cleanup-action",
+        value_name = "ACTION",
+        conflicts_with = "bundle_dir"
+    )]
+    cleanup_action: Option<String>,
+    /// 跳过运行可执行文件探测版本号
+    #[arg(long = "skip-version-probe")]
+    skip_version_probe: bool,
+    /// 覆盖已存在的发布资产
+    #[arg(long)]
+    force: bool,
+    /// 只预演，不写远程
+    #[arg(long = "dry-run")]
+    dry_run: bool,
+    /// 以 JSON 输出
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(group(
+    ArgGroup::new("unpublish_target")
+        .required(true)
+        .args(["id", "repo_dir", "repo"])
+))]
+struct UnpublishArgs {
+    /// 直接指定 CLI id
+    #[arg(long, value_name = "ID")]
+    id: Option<String>,
+    /// 项目源码根目录
+    #[arg(long = "repo-dir", value_name = "DIR")]
+    repo_dir: Option<PathBuf>,
+    /// 在 eucli-run 中登记的仓库 id
+    #[arg(long, value_name = "ID")]
+    repo: Option<String>,
+    /// 配合 --repo-dir / --repo 显式指定 eucli-cli.json 路径
+    #[arg(long, value_name = "PATH")]
+    manifest: Option<PathBuf>,
+    /// 只预演，不写远程
+    #[arg(long = "dry-run")]
+    dry_run: bool,
+    /// 以 JSON 输出
+    #[arg(long)]
+    json: bool,
+}
+
+struct Session {
+    config_path: PathBuf,
+    config: CliConfig,
+    target: String,
+    eucli_release_config: Option<PathBuf>,
+    eucli_run_registry: Option<PathBuf>,
+}
+
+impl Session {
+    fn load(global: &GlobalArgs) -> Result<Self> {
+        let config_path = config::resolve_config_path(global.config.as_deref())?;
+        let config = config::load_config(&config_path)?;
+        let target = global
+            .target
+            .clone()
+            .unwrap_or_else(|| config.default_target.clone());
+        Ok(Self {
+            config_path,
+            config,
+            target,
+            eucli_release_config: global.eucli_release_config.clone(),
+            eucli_run_registry: global.eucli_run_registry.clone(),
+        })
+    }
+
+    fn run_client(&self) -> CliEucliRunClient {
+        CliEucliRunClient::new(self.config.eucli_run_bin.clone().unwrap_or_default())
+    }
+
+    fn release_client(&self) -> CliEucliReleaseClient {
+        CliEucliReleaseClient::new()
+    }
+
+    fn release_bin(&self) -> String {
+        self.config.eucli_release_bin.clone().unwrap_or_default()
+    }
+
+    fn default_bundle_out_dir(&self, cli_id: &str, version: &str) -> Result<PathBuf> {
+        config::resolve_bundle_out_dir(&self.config_path, &self.config, cli_id, version)
+    }
+
+    fn resolve_repo_dir(&self, repo_dir: Option<&Path>, repo_id: Option<&str>) -> Result<PathBuf> {
+        if let Some(dir) = repo_dir {
+            return Ok(dir.to_path_buf());
+        }
+        match repo_id {
+            Some(id) => self
+                .run_client()
+                .resolve_repo_dir(id, self.eucli_run_registry.as_deref()),
+            None => Err(CliReleaseError::Validation(
+                "必须提供 --repo-dir 或 --repo".to_string(),
+            )),
+        }
+    }
+}
+
+fn dispatch(cli: Cli) -> Result<i32> {
+    let session = Session::load(&cli.global)?;
+    match cli.command {
+        Command::Config(action) => run_config(&session, action),
+        Command::Pack(args) => run_pack(&session, &args),
+        Command::Verify(args) => run_verify(&session, &args),
+        Command::Publish(args) => run_publish(&session, &args),
+        Command::Unpublish(args) => run_unpublish(&session, &args),
+    }
+}
+
+fn run_config(session: &Session, action: ConfigAction) -> Result<i32> {
+    match action {
+        ConfigAction::Show(args) => {
+            if args.json {
+                print_json(&serde_json::json!({
+                    "configPath": session.config_path.to_string_lossy(),
+                    "config": &session.config,
+                }))?;
+            } else {
+                let mut out = String::new();
+                let _ = writeln!(out, "配置文件：{}", session.config_path.display());
+                let _ = writeln!(out, "default_target：{}", session.config.default_target);
+                let _ = writeln!(
+                    out,
+                    "eucli_release_bin：{}",
+                    or_unset(session.config.eucli_release_bin.as_deref())
+                );
+                let _ = writeln!(
+                    out,
+                    "eucli_run_bin：{}",
+                    or_unset(session.config.eucli_run_bin.as_deref())
+                );
+                let _ = writeln!(
+                    out,
+                    "cli_out_dir：{}",
+                    or_unset(session.config.cli_out_dir.as_deref())
+                );
+                print_text(out.trim_end())?;
+            }
+            Ok(0)
+        }
+        ConfigAction::Set(args) => {
+            let mut config = session.config.clone();
+            if let Some(value) = &args.default_target {
+                config.default_target = value.trim().to_string();
+            }
+            if let Some(value) = &args.eucli_release_bin {
+                config.eucli_release_bin = optional_trimmed(value);
+            }
+            if let Some(value) = &args.eucli_run_bin {
+                config.eucli_run_bin = optional_trimmed(value);
+            }
+            if let Some(value) = &args.cli_out_dir {
+                config.cli_out_dir = optional_trimmed(value);
+            }
+            config::save_config(&session.config_path, &config)?;
+            print_text(&format!("已写入配置：{}", session.config_path.display()))?;
+            Ok(0)
+        }
+    }
+}
+
+fn run_pack(session: &Session, args: &PackArgs) -> Result<i32> {
+    let repo_dir =
+        session.resolve_repo_dir(args.source.repo_dir.as_deref(), args.source.repo.as_deref())?;
+    let (_, facts) = manifest::load_manifest_facts(&repo_dir, args.source.manifest.as_deref())?;
+    let version = common::read_version(&repo_dir, &facts.version_source)?;
+    let out_dir = match &args.out_dir {
+        Some(dir) => dir.clone(),
+        None => session.default_bundle_out_dir(&facts.id, &version)?,
+    };
+    let result = packager::pack_cli_bundle_with_facts(&repo_dir, &facts, &args.input, &out_dir)?;
+    if args.json {
+        print_json(&result)?;
+    } else {
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "已生成 CLI 标准三件套：{} v{}",
+            result.id, result.version
+        );
+        let _ = writeln!(out, "目录：{}", result.bundle_dir.display());
+        let _ = writeln!(
+            out,
+            "压缩包：{}（{} 字节，sha256: {}）",
+            result.archive.file_name, result.archive.size_bytes, result.archive.sha256
+        );
+        let _ = writeln!(
+            out,
+            "程序：{}（{} 字节，sha256: {}）",
+            result.executable.file_name, result.executable.size_bytes, result.executable.sha256
+        );
+        let _ = writeln!(
+            out,
+            "校验清单：{}（{} 字节，sha256: {}）",
+            result.checksums.file_name, result.checksums.size_bytes, result.checksums.sha256
+        );
+        print_text(out.trim_end())?;
+    }
+    Ok(0)
+}
+
+fn run_verify(session: &Session, args: &VerifyArgs) -> Result<i32> {
+    let repo_dir =
+        session.resolve_repo_dir(args.source.repo_dir.as_deref(), args.source.repo.as_deref())?;
+    let (_, facts) = manifest::load_manifest_facts(&repo_dir, args.source.manifest.as_deref())?;
+    let version = common::read_version(&repo_dir, &facts.version_source)?;
+    let bundle_dir = match &args.bundle_dir {
+        Some(dir) => dir.clone(),
+        None => session.default_bundle_out_dir(&facts.id, &version)?,
+    };
+    let result = verify::verify_cli_bundle_with_facts(
+        &repo_dir,
+        &facts,
+        &bundle_dir,
+        &VerifyOptions {
+            skip_version_probe: args.skip_version_probe,
+            catalog_path: args.catalog.clone(),
+        },
+    )?;
+
+    if args.json {
+        print_json(&result)?;
+    } else {
+        let mut out = String::new();
+        let _ = writeln!(out, "校验通过：{} v{}", result.id, result.version);
+        let _ = writeln!(out, "产物目录：{}", result.bundle_dir.display());
+        for check in &result.checks {
+            match &check.detail {
+                Some(detail) => {
+                    let _ = writeln!(out, "  [通过] {}（{detail}）", check.name);
+                }
+                None => {
+                    let _ = writeln!(out, "  [通过] {}", check.name);
+                }
+            }
+        }
+        if let Some(cat) = &result.catalog {
+            let _ = writeln!(
+                out,
+                "目录条目：{} v{}（tag={}，{} 个资产）",
+                cat.id, cat.version, cat.tag, cat.asset_count
+            );
+        }
+        print_text(out.trim_end())?;
+    }
+    Ok(0)
+}
+
+fn run_publish(session: &Session, args: &PublishArgs) -> Result<i32> {
+    let repo_dir =
+        session.resolve_repo_dir(args.source.repo_dir.as_deref(), args.source.repo.as_deref())?;
+    let (_, facts) = manifest::load_manifest_facts(&repo_dir, args.source.manifest.as_deref())?;
+    let version = common::read_version(&repo_dir, &facts.version_source)?;
+
+    if !args.build {
+        let bundle_dir = match &args.bundle_dir {
+            Some(dir) => dir.clone(),
+            None => session.default_bundle_out_dir(&facts.id, &version)?,
+        };
+        return publish_cli_bundle(session, args, &repo_dir, &facts, &bundle_dir);
+    }
+
+    let build_action = resolve_build_action(args.build_action.as_deref(), &facts)?;
+    let cleanup_action = resolve_cleanup_action(args.cleanup_action.as_deref(), &facts);
+
+    let repo_id = args.source.repo.as_deref().unwrap_or(&facts.id);
+    let receipt = session.run_client().run_action_json(
+        repo_id,
+        &build_action,
+        session.eucli_run_registry.as_deref(),
+    )?;
+    let cleanup_branch = runner::extract_optional_artifact_field(&receipt, "branch");
+
+    let main_result = (|| -> Result<i32> {
+        let raw_input = runner::extract_artifact_path(&receipt, &repo_dir)?;
+        let out_dir = match &args.out_dir {
+            Some(dir) => dir.clone(),
+            None => session.default_bundle_out_dir(&facts.id, &version)?,
+        };
+        let packed = packager::pack_cli_bundle_with_facts(&repo_dir, &facts, &raw_input, &out_dir)?;
+        publish_cli_bundle(session, args, &repo_dir, &facts, &packed.bundle_dir)
+    })();
+
+    match main_result {
+        Ok(code) => {
+            run_publish_cleanup(session, repo_id, &cleanup_action, cleanup_branch.as_deref())?;
+            Ok(code)
+        }
+        Err(main_err) => {
+            if let Err(cleanup_err) =
+                run_publish_cleanup(session, repo_id, &cleanup_action, cleanup_branch.as_deref())
+            {
+                eprintln!("警告：发布失败后的收尾动作执行失败：{cleanup_err}");
+            }
+            Err(main_err)
+        }
+    }
+}
+
+fn resolve_build_action(cli_override: Option<&str>, facts: &ManifestFacts) -> Result<String> {
+    let raw = cli_override
+        .or(facts.build_action.as_deref())
+        .unwrap_or(DEFAULT_BUILD_ACTION);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliReleaseError::Validation(
+            "--build-action 不能为空".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn resolve_cleanup_action(cli_override: Option<&str>, facts: &ManifestFacts) -> String {
+    cli_override
+        .or(facts.cleanup_action.as_deref())
+        .unwrap_or(DEFAULT_CLEANUP_ACTION)
+        .trim()
+        .to_string()
+}
+
+fn publish_cli_bundle(
+    session: &Session,
+    args: &PublishArgs,
+    repo_dir: &Path,
+    facts: &ManifestFacts,
+    bundle_dir: &Path,
+) -> Result<i32> {
+    let verified = verify::verify_cli_bundle_with_facts(
+        repo_dir,
+        facts,
+        bundle_dir,
+        &VerifyOptions {
+            skip_version_probe: args.skip_version_probe,
+            catalog_path: None,
+        },
+    )?;
+
+    let entry = catalog::build_cli_catalog_entry(facts);
+    let entry_file = write_entry_temp_file(&entry)?;
+
+    let request = ReleasePublishRequest {
+        release_bin: session.release_bin(),
+        release_config: session.eucli_release_config.clone(),
+        target: session.target.clone(),
+        id: facts.id.clone(),
+        version: verified.version.clone(),
+        name: format!("{} v{}", facts.name, verified.version),
+        description: facts.description.clone(),
+        assets: verified.ordered_asset_paths(),
+        entry_json_path: entry_file.path().to_path_buf(),
+        force: args.force,
+        dry_run: args.dry_run,
+    };
+
+    let response = session.release_client().publish(&request)?;
+    drop(entry_file);
+
+    if args.json {
+        print_json(&response)?;
+    } else {
+        let mut out = String::new();
+        let verb = if args.dry_run {
+            "发布预演完成"
+        } else {
+            "发布完成"
+        };
+        let _ = writeln!(
+            out,
+            "{verb}：{} v{} → {}",
+            facts.id, verified.version, session.target
+        );
+        let _ = writeln!(out, "产物目录：{}", verified.bundle_dir.display());
+        let _ = writeln!(
+            out,
+            "压缩包：{}（sha256: {}）",
+            verified.archive.file_name, verified.archive.sha256
+        );
+        let _ = writeln!(
+            out,
+            "程序：{}（sha256: {}）",
+            verified.executable.file_name, verified.executable.sha256
+        );
+        let _ = writeln!(
+            out,
+            "校验清单：{}（sha256: {}）",
+            verified.checksums.file_name, verified.checksums.sha256
+        );
+        print_text(out.trim_end())?;
+    }
+    Ok(0)
+}
+
+fn run_publish_cleanup(
+    session: &Session,
+    repo_id: &str,
+    cleanup_action: &str,
+    cleanup_branch: Option<&str>,
+) -> Result<()> {
+    if cleanup_action.is_empty() {
+        return Ok(());
+    }
+    let actions = session
+        .run_client()
+        .list_actions_json(repo_id, session.eucli_run_registry.as_deref())?;
+    if !runner::has_action(&actions, cleanup_action) {
+        return Ok(());
+    }
+    let extra_args: Vec<String> = cleanup_branch.map(str::to_string).into_iter().collect();
+    session.run_client().run_action_json_with_args(
+        repo_id,
+        cleanup_action,
+        &extra_args,
+        session.eucli_run_registry.as_deref(),
+    )?;
+    Ok(())
+}
+
+fn run_unpublish(session: &Session, args: &UnpublishArgs) -> Result<i32> {
+    let cli_id = resolve_unpublish_id(session, args)?;
+    let request = ReleaseUnpublishRequest {
+        release_bin: session.release_bin(),
+        release_config: session.eucli_release_config.clone(),
+        target: session.target.clone(),
+        id: cli_id.clone(),
+        dry_run: args.dry_run,
+    };
+    let response = session.release_client().unpublish(&request)?;
+    if args.json {
+        print_json(&response)?;
+    } else {
+        let verb = if args.dry_run {
+            "下架预演完成"
+        } else {
+            "下架完成"
+        };
+        print_text(&format!("{verb}：{cli_id} ← {}", session.target))?;
+    }
+    Ok(0)
+}
+
+fn resolve_unpublish_id(session: &Session, args: &UnpublishArgs) -> Result<String> {
+    if let Some(id) = &args.id {
+        let trimmed = id.trim();
+        if !is_safe_id(trimmed) {
+            return Err(CliReleaseError::Validation(format!(
+                "--id 不合法（只允许字母、数字、_ 和 -）：{id}"
+            )));
+        }
+        return Ok(trimmed.to_string());
+    }
+    let repo_dir = session.resolve_repo_dir(args.repo_dir.as_deref(), args.repo.as_deref())?;
+    let (_, facts) = manifest::load_manifest_facts(&repo_dir, args.manifest.as_deref())?;
+    Ok(facts.id)
+}
+
+fn write_entry_temp_file(entry: &Value) -> Result<tempfile::NamedTempFile> {
+    let mut file = tempfile::Builder::new()
+        .prefix("eucli-cli-entry-")
+        .suffix(".json")
+        .tempfile()
+        .map_err(|error| CliReleaseError::io("创建临时目录条目文件失败", error))?;
+    let payload = serde_json::to_vec_pretty(entry)
+        .map_err(|error| CliReleaseError::Catalog(format!("序列化目录条目失败：{error}")))?;
+    file.write_all(&payload)
+        .map_err(|error| CliReleaseError::io("写入临时目录条目文件失败", error))?;
+    file.flush()
+        .map_err(|error| CliReleaseError::io("刷新临时目录条目文件失败", error))?;
+    Ok(file)
+}
+
+fn optional_trimmed(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn or_unset(value: Option<&str>) -> &str {
+    value.unwrap_or("（未设置）")
+}
+
+fn print_json<T: serde::Serialize>(value: &T) -> Result<()> {
+    let rendered = serde_json::to_string_pretty(value)
+        .map_err(|error| CliReleaseError::Validation(format!("序列化 JSON 输出失败：{error}")))?;
+    print_text(&rendered)
+}
+
+fn print_text(text: &str) -> Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{text}").map_err(|error| CliReleaseError::io("写入标准输出失败", error))
+}

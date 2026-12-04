@@ -1,0 +1,10 @@
+{
+  "$comment": "eucli-cli-release-protocol 动作清单（eucli-run.json），默认工作目录为仓库根目录。",
+  "actions": {
+    "build": "cargo build --release",
+    "test": "cargo test",
+    "fmt-check": "cargo fmt --check",
+    "clippy": "cargo clippy --all-targets -- -D warnings",
+    "version": "cargo run --quiet -- --version"
+  }
+}
