@@ -266,8 +266,9 @@ fn config_set_and_show_round_trip() {
 fn pack_verify_and_publish_full_flow_with_real_version_probe() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = dir.path().join("cfg").join("config.toml");
-    // Our own binary reports version `0.1.0` from Cargo.toml.
-    let (repo_dir, built_exe) = setup_real_versioned_repo(dir.path(), "0.1.0");
+    // Our own binary reports its CARGO_PKG_VERSION from Cargo.toml.
+    let pkg_ver = env!("CARGO_PKG_VERSION");
+    let (repo_dir, built_exe) = setup_real_versioned_repo(dir.path(), pkg_ver);
 
     let release_log = dir.path().join("release.args.log");
     let entry_dump = dir.path().join("dumped_entry.json");
@@ -276,7 +277,7 @@ fn pack_verify_and_publish_full_flow_with_real_version_probe() {
         "mock-release",
         &release_log,
         Some(&entry_dump),
-        r#"{"id":"sample-cli","version":"0.1.0","dryRun":true}"#,
+        &format!(r#"{{"id":"sample-cli","version":"{pkg_ver}","dryRun":true}}"#),
         0,
     );
 
@@ -314,12 +315,10 @@ fn pack_verify_and_publish_full_flow_with_real_version_probe() {
         String::from_utf8_lossy(&pack_out.stderr)
     );
     let packed: Value = serde_json::from_slice(&pack_out.stdout).unwrap();
+    let expected_zip = format!("sample-cli-v{pkg_ver}-windows-x86_64.zip");
     assert_eq!(packed["id"], "sample-cli");
-    assert_eq!(packed["version"], "0.1.0");
-    assert_eq!(
-        packed["archive"]["fileName"],
-        "sample-cli-v0.1.0-windows-x86_64.zip"
-    );
+    assert_eq!(packed["version"], pkg_ver);
+    assert_eq!(packed["archive"]["fileName"], expected_zip);
     assert_eq!(packed["executable"]["fileName"], "sample-cli.exe");
     assert_eq!(packed["checksums"]["fileName"], "SHA256SUMS.txt");
 
@@ -346,7 +345,7 @@ fn pack_verify_and_publish_full_flow_with_real_version_probe() {
     assert!(verified["checks"][3]["detail"]
         .as_str()
         .unwrap()
-        .contains("0.1.0"));
+        .contains(pkg_ver));
 
     // 3. publish --dry-run
     let pub_out = Command::new(protocol_bin())
@@ -378,7 +377,7 @@ fn pack_verify_and_publish_full_flow_with_real_version_probe() {
         .windows(2)
         .any(|w| w == ["--target", "eucli-cli"]));
     assert!(logged_args.windows(2).any(|w| w == ["--id", "sample-cli"]));
-    assert!(logged_args.windows(2).any(|w| w == ["--version", "0.1.0"]));
+    assert!(logged_args.windows(2).any(|w| w == ["--version", pkg_ver]));
     assert!(logged_args.iter().any(|a| a == "--dry-run"));
     assert!(logged_args.iter().any(|a| a == "--force"));
 
@@ -389,7 +388,7 @@ fn pack_verify_and_publish_full_flow_with_real_version_probe() {
         .map(|w| w[1].as_str())
         .collect();
     assert_eq!(asset_args.len(), 3, "{logged_args:?}");
-    assert!(asset_args[0].ends_with("sample-cli-v0.1.0-windows-x86_64.zip"));
+    assert!(asset_args[0].ends_with(&expected_zip));
     assert!(asset_args[1].ends_with("sample-cli.exe"));
     assert!(asset_args[2].ends_with("SHA256SUMS.txt"));
 
@@ -474,7 +473,7 @@ fn publish_aborts_before_calling_eucli_release_when_version_probe_mismatches() {
 fn publish_build_runs_cleanup_even_when_release_fails_and_supports_manifest_override() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = dir.path().join("cfg").join("config.toml");
-    let (repo_dir, built_exe) = setup_real_versioned_repo(dir.path(), "0.1.0");
+    let (repo_dir, built_exe) = setup_real_versioned_repo(dir.path(), env!("CARGO_PKG_VERSION"));
 
     // Move manifest to a custom path to test `--manifest` for multi-product repos.
     let custom_manifest_dir = repo_dir.join("cli-meta");
@@ -640,4 +639,31 @@ fn unpublish_delegates_to_eucli_release() {
             "--json",
         ]
     );
+}
+
+#[test]
+fn publish_rejects_build_combined_with_repo_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("cfg").join("config.toml");
+    let (repo_dir, _built_exe) = setup_real_versioned_repo(dir.path(), env!("CARGO_PKG_VERSION"));
+
+    let out = Command::new(protocol_bin())
+        .args([
+            "--config",
+            &path_str(&cfg),
+            "publish",
+            "--repo-dir",
+            &path_str(&repo_dir),
+            "--build",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--build 不能与 --repo-dir 混用"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("CF 分支工作树"), "{stderr}");
 }

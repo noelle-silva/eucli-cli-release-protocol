@@ -87,6 +87,16 @@ enum Command {
     /// 离线校验标准 CLI 发布三件套（含版本探测）
     Verify(VerifyArgs),
     /// 校验并发布标准 CLI 三件套（先离线校验，再委托 eucli-release）
+    #[command(after_help = "\
+发布模式说明：
+  1. 主分支一键发布（经 eucli-run 登记目录构建）：
+     eucli-cli-release-protocol publish --repo <ID> --build
+  2. CF 分支工作树发布（不碰主分支，禁止加 --build）：
+     先在分支工作树内自行编译出可执行程序，再依次执行：
+       eucli-cli-release-protocol pack --repo-dir <分支工作树> --input <可执行程序>
+       eucli-cli-release-protocol publish --repo-dir <分支工作树>
+
+注意：--build 只能配合 --repo <ID> 使用，禁止与 --repo-dir 混用，防止读分支清单却编主分支代码。")]
     Publish(PublishArgs),
     /// 从 CLI 目录中下架工具
     Unpublish(UnpublishArgs),
@@ -131,10 +141,10 @@ struct ConfigSetArgs {
         .args(["repo_dir", "repo"])
 ))]
 struct RepoSourceArgs {
-    /// 项目源码根目录
+    /// 项目源码根目录（支持直接指向 CF 分支工作树；与 publish --build 互斥）
     #[arg(long = "repo-dir", value_name = "DIR")]
     repo_dir: Option<PathBuf>,
-    /// 在 eucli-run 中登记的仓库 id
+    /// 在 eucli-run 中登记的仓库 id（默认指向主仓库目录）
     #[arg(long, value_name = "ID")]
     repo: Option<String>,
     /// 显式指定 eucli-cli.json 路径（适合单仓库多产物，相对 repo-dir 或绝对路径）
@@ -182,7 +192,7 @@ struct PublishArgs {
     /// 待发布的标准三件套目录（默认取外部输出目录 <out_root>/<id>/v<version>）
     #[arg(long = "bundle-dir", value_name = "DIR")]
     bundle_dir: Option<PathBuf>,
-    /// 发布前先调用 eucli-run 执行构建动作并封装标准三件套（与 --bundle-dir 互斥）
+    /// 发布前先调用 eucli-run 在已登记目录执行构建动作并封装标准三件套（仅配合 --repo 使用，与 --bundle-dir / --repo-dir 互斥）
     #[arg(long, conflicts_with = "bundle_dir")]
     build: bool,
     /// 配合 --build 指定三件套输出目录（与 --bundle-dir 互斥）
@@ -195,7 +205,7 @@ struct PublishArgs {
         conflicts_with = "bundle_dir"
     )]
     build_action: Option<String>,
-    /// 配合 --build 在发布结束后调用的 eucli-run 收尾动作名（默认取清单 build.cleanupAction，否则 package-cli-cleanup；传空串禁用）
+    /// 配合 --build 在发布结束后调用的 eucli-run 收尾钩子（默认取清单 build.cleanupAction，否则 package-cli-cleanup；本工具不自行开 CF 分支，未声明则跳过，传空串禁用）
     #[arg(
         long = "cleanup-action",
         value_name = "ACTION",
@@ -463,10 +473,18 @@ fn run_publish(session: &Session, args: &PublishArgs) -> Result<i32> {
         return publish_cli_bundle(session, args, &repo_dir, &facts, &bundle_dir);
     }
 
+    if args.source.repo_dir.is_some() {
+        return Err(CliReleaseError::Validation(
+            "--build 不能与 --repo-dir 混用：--build 会通过 eucli-run 在已登记的主仓库目录执行构建，不会编译 --repo-dir 指定的分支目录。若要在 CF 分支工作树发布，请先在该分支目录自行编译出可执行程序，再依次执行 pack --repo-dir <DIR> --input <EXE> 与 publish --repo-dir <DIR>（不要加 --build）；若要发布已登记的主分支，请改用 --repo <ID> --build".to_string(),
+        ));
+    }
+
     let build_action = resolve_build_action(args.build_action.as_deref(), &facts)?;
     let cleanup_action = resolve_cleanup_action(args.cleanup_action.as_deref(), &facts);
 
-    let repo_id = args.source.repo.as_deref().unwrap_or(&facts.id);
+    let repo_id = args.source.repo.as_deref().ok_or_else(|| {
+        CliReleaseError::Validation("--build 必须配合 --repo <ID> 使用".to_string())
+    })?;
     let receipt = session.run_client().run_action_json(
         repo_id,
         &build_action,

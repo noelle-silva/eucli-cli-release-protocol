@@ -137,16 +137,40 @@ eucli-cli-release-protocol publish (--repo-dir <DIR> | --repo <ID>) [--manifest 
     [--skip-version-probe] [--force] [--dry-run] [--json]
 ```
 
-先本地封装与离线校验，全部通过后再组装统一目录条目模板并调用 `eucli-release publish` 一次上传 3 个资产：
+先本地封装与离线校验，全部通过后再组装统一目录条目模板并调用 `eucli-release publish` 一次上传 3 个资产。
+
+#### 主分支发布 vs CF 分支工作树发布
+
+这两种发布路径的边界明确分开，不要混用：
+
+- **主分支一键发布（`--repo <ID> --build`）**：`eucli-run` 注册表里登记的通常是主仓库目录，执行 `publish --repo <ID> --build` 会在该已登记目录里触发构建动作并完成封装、校验与发布。
+- **CF 分支工作树发布（`--repo-dir <分支工作树>`，不加 `--build`）**：如果你在 `eucli-cf` 开发空间里开了独立分支（例如 `...\worktrees\<任务>\<主题>`），想直接从该分支发布而不碰主分支，请按以下三步执行：
 
 ```text
-# 分步发布
+# 1. 在 CF 分支工作树内自行编译出可执行程序（或原始压缩包）
+# 2. 用 --repo-dir 指向分支工作树封装标准三件套（对分支源码只读）
+eucli-cli-release-protocol pack --repo-dir <分支工作树路径> --input <编译出的可执行程序>
+
+# 3. 用 --repo-dir 指向同一分支工作树完成校验与发布（不要加 --build）
+eucli-cli-release-protocol verify --repo-dir <分支工作树路径>
+eucli-cli-release-protocol publish --repo-dir <分支工作树路径> --dry-run
+eucli-cli-release-protocol publish --repo-dir <分支工作树路径>
+```
+
+> 为什么禁止 `--repo-dir <分支工作树> --build`？因为 `--build` 底层会调 `eucli-run run <ID> <build-action>`，执行目录来自 `eucli-run` 登记的主仓库，而不是 `--repo-dir`；为防止“清单读的是分支、编出来的却是主分支代码”，代码层面已直接拦截该组合。
+>
+> **关于收尾钩子（`--cleanup-action`）**：本工具自身不会调用 `eucli-cf` 创建临时分支；当前大多数仓库的构建动作也仍在主仓库目录直接执行。`--cleanup-action` 仅作为预留钩子，供在构建动作内部自行开临时 CF 分支的仓库在发布结束后清理；未声明该动作的仓库会自动静默跳过。
+
+常用示例：
+
+```text
+# 分步发布（既可用于主分支，也可用 --repo-dir 指向 CF 分支工作树）
 eucli-cli-release-protocol pack --repo eucli-recycle --input target\release\eucli-recycle.exe
 eucli-cli-release-protocol verify --repo eucli-recycle
 eucli-cli-release-protocol publish --repo eucli-recycle --dry-run
 eucli-cli-release-protocol publish --repo eucli-recycle
 
-# 自动构建 + 封装 + 校验 + 上传 + 收尾清理
+# 主分支一键构建 + 封装 + 校验 + 上传 + 可选收尾
 eucli-cli-release-protocol publish --repo eucli-code-factory --build --dry-run
 eucli-cli-release-protocol publish --repo eucli-code-factory --build
 ```
