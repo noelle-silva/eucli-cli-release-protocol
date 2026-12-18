@@ -196,9 +196,24 @@ fn write_mock_run_shim(
     path
 }
 
+fn host_platform_name() -> &'static str {
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        "windows-x86_64"
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        "linux-x86_64"
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        "linux-aarch64"
+    }
+}
+
 /// Set up a test repository whose executable is a real copy of our own compiled
-/// binary (which prints `eucli-cli-release-protocol 0.1.0` on `--version`),
-/// exercising authentic subprocess version probing on Windows!
+/// binary (which prints `eucli-cli-release-protocol <ver>` on `--version`),
+/// exercising authentic subprocess version probing on the current host platform.
 fn setup_real_versioned_repo(root: &Path, declared_version: &str) -> (PathBuf, PathBuf) {
     let repo_dir = root.join("sample-repo");
     fs::create_dir_all(&repo_dir).unwrap();
@@ -217,6 +232,7 @@ fn setup_real_versioned_repo(root: &Path, declared_version: &str) -> (PathBuf, P
           "versionSource": "Cargo.toml",
           "package": {
             "windowsExecutable": "sample-cli.exe",
+            "linuxExecutable": "sample-cli",
             "include": ["README.md"]
           },
           "verify": {
@@ -226,7 +242,12 @@ fn setup_real_versioned_repo(root: &Path, declared_version: &str) -> (PathBuf, P
     )
     .unwrap();
 
-    let built_exe = root.join("built").join("sample-cli.exe");
+    let built_name = if cfg!(windows) {
+        "sample-cli.exe"
+    } else {
+        "sample-cli"
+    };
+    let built_exe = root.join("built").join(built_name);
     fs::create_dir_all(built_exe.parent().unwrap()).unwrap();
     fs::copy(protocol_bin(), &built_exe).unwrap();
     (repo_dir, built_exe)
@@ -295,7 +316,8 @@ fn pack_verify_and_publish_full_flow_with_real_version_probe() {
         .unwrap();
     assert!(set_out.status.success(), "{:?}", set_out);
 
-    // 1. pack
+    // 1. pack for the current host platform
+    let host_platform = host_platform_name();
     let pack_out = Command::new(protocol_bin())
         .args([
             "--config",
@@ -303,6 +325,8 @@ fn pack_verify_and_publish_full_flow_with_real_version_probe() {
             "pack",
             "--repo-dir",
             &path_str(&repo_dir),
+            "--platform",
+            host_platform,
             "--input",
             &path_str(&built_exe),
             "--json",
@@ -315,11 +339,20 @@ fn pack_verify_and_publish_full_flow_with_real_version_probe() {
         String::from_utf8_lossy(&pack_out.stderr)
     );
     let packed: Value = serde_json::from_slice(&pack_out.stdout).unwrap();
-    let expected_zip = format!("sample-cli-v{pkg_ver}-windows-x86_64.zip");
+    let expected_archive = if cfg!(windows) {
+        format!("sample-cli-v{pkg_ver}-windows-x86_64.zip")
+    } else {
+        format!("sample-cli-v{pkg_ver}-{host_platform}.tar.gz")
+    };
+    let expected_standalone = if cfg!(windows) {
+        "sample-cli.exe".to_string()
+    } else {
+        format!("sample-cli-{host_platform}")
+    };
     assert_eq!(packed["id"], "sample-cli");
     assert_eq!(packed["version"], pkg_ver);
-    assert_eq!(packed["archive"]["fileName"], expected_zip);
-    assert_eq!(packed["executable"]["fileName"], "sample-cli.exe");
+    assert_eq!(packed["archive"]["fileName"], expected_archive);
+    assert_eq!(packed["executable"]["fileName"], expected_standalone);
     assert_eq!(packed["checksums"]["fileName"], "SHA256SUMS.txt");
 
     // 2. verify (including live `--version` execution of the packaged exe!)
@@ -381,15 +414,15 @@ fn pack_verify_and_publish_full_flow_with_real_version_probe() {
     assert!(logged_args.iter().any(|a| a == "--dry-run"));
     assert!(logged_args.iter().any(|a| a == "--force"));
 
-    // Verify all 3 assets were passed in canonical order (zip, exe, SHA256SUMS.txt).
+    // Verify all 3 assets were passed in canonical order (archive, exe, SHA256SUMS.txt).
     let asset_args: Vec<&str> = logged_args
         .windows(2)
         .filter(|w| w[0] == "--asset")
         .map(|w| w[1].as_str())
         .collect();
     assert_eq!(asset_args.len(), 3, "{logged_args:?}");
-    assert!(asset_args[0].ends_with(&expected_zip));
-    assert!(asset_args[1].ends_with("sample-cli.exe"));
+    assert!(asset_args[0].ends_with(&expected_archive));
+    assert!(asset_args[1].ends_with(&expected_standalone));
     assert!(asset_args[2].ends_with("SHA256SUMS.txt"));
 
     // Inspect the dumped catalog entry template.
@@ -445,6 +478,8 @@ fn publish_aborts_before_calling_eucli_release_when_version_probe_mismatches() {
             "pack",
             "--repo-dir",
             &path_str(&repo_dir),
+            "--platform",
+            host_platform_name(),
             "--input",
             &path_str(&built_exe),
         ])
@@ -666,4 +701,141 @@ fn publish_rejects_build_combined_with_repo_dir() {
         "{stderr}"
     );
     assert!(stderr.contains("CF 分支工作树"), "{stderr}");
+}
+
+#[test]
+fn pack_verify_and_publish_three_platform_bundle() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("cfg").join("config.toml");
+    let pkg_ver = env!("CARGO_PKG_VERSION");
+    let (repo_dir, host_exe) = setup_real_versioned_repo(dir.path(), pkg_ver);
+
+    let built_dir = dir.path().join("multi-built");
+    fs::create_dir_all(&built_dir).unwrap();
+    let win_bin = built_dir.join("sample-cli.exe");
+    let x64_bin = built_dir.join("sample-cli-x64");
+    let arm_bin = built_dir.join("sample-cli-arm64");
+    fs::write(&win_bin, b"MZ-foreign-win").unwrap();
+    fs::write(&x64_bin, b"\x7fELF-foreign-x64").unwrap();
+    fs::write(&arm_bin, b"\x7fELF-foreign-arm64").unwrap();
+
+    // Replace the host platform's binary with the real compiled executable so
+    // live `--version` probing runs on the host while foreign targets skip cleanly.
+    match host_platform_name() {
+        "windows-x86_64" => {
+            fs::copy(&host_exe, &win_bin).unwrap();
+        }
+        "linux-x86_64" => {
+            fs::copy(&host_exe, &x64_bin).unwrap();
+        }
+        "linux-aarch64" => {
+            fs::copy(&host_exe, &arm_bin).unwrap();
+        }
+        _ => {}
+    }
+
+    let release_log = dir.path().join("release.args.log");
+    let mock_release = write_mock_release_shim(
+        dir.path(),
+        "mock-release-multi",
+        &release_log,
+        None,
+        &format!(r#"{{"id":"sample-cli","version":"{pkg_ver}","dryRun":true}}"#),
+        0,
+    );
+    assert!(Command::new(protocol_bin())
+        .args([
+            "--config",
+            &path_str(&cfg),
+            "config",
+            "set",
+            "--eucli-release-bin",
+            &path_str(&mock_release),
+        ])
+        .status()
+        .unwrap()
+        .success());
+
+    let pack_out = Command::new(protocol_bin())
+        .args([
+            "--config",
+            &path_str(&cfg),
+            "pack",
+            "--repo-dir",
+            &path_str(&repo_dir),
+            "--platform-input",
+            &format!("windows-x86_64={}", path_str(&win_bin)),
+            "--platform-input",
+            &format!("linux-x86_64={}", path_str(&x64_bin)),
+            "--platform-input",
+            &format!("linux-aarch64={}", path_str(&arm_bin)),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pack_out.status.success(),
+        "multi-platform pack failed: {}",
+        String::from_utf8_lossy(&pack_out.stderr)
+    );
+    let packed: Value = serde_json::from_slice(&pack_out.stdout).unwrap();
+    assert_eq!(packed["platforms"].as_array().unwrap().len(), 3);
+
+    let verify_out = Command::new(protocol_bin())
+        .args([
+            "--config",
+            &path_str(&cfg),
+            "verify",
+            "--repo-dir",
+            &path_str(&repo_dir),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        verify_out.status.success(),
+        "multi-platform verify failed: {}",
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
+    let verified: Value = serde_json::from_slice(&verify_out.stdout).unwrap();
+    assert_eq!(verified["platforms"].as_array().unwrap().len(), 3);
+    let probe_detail = verified["checks"][3]["detail"].as_str().unwrap();
+    assert!(probe_detail.contains(pkg_ver), "{probe_detail}");
+    assert!(probe_detail.contains("跳过非本机平台"), "{probe_detail}");
+
+    let pub_out = Command::new(protocol_bin())
+        .args([
+            "--config",
+            &path_str(&cfg),
+            "publish",
+            "--repo-dir",
+            &path_str(&repo_dir),
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pub_out.status.success(),
+        "multi-platform publish failed: {}",
+        String::from_utf8_lossy(&pub_out.stderr)
+    );
+    let logged_args: Vec<String> = fs::read_to_string(&release_log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let asset_args: Vec<&str> = logged_args
+        .windows(2)
+        .filter(|w| w[0] == "--asset")
+        .map(|w| w[1].as_str())
+        .collect();
+    assert_eq!(asset_args.len(), 7, "{asset_args:?}");
+    assert!(asset_args[0].ends_with(&format!("sample-cli-v{pkg_ver}-windows-x86_64.zip")));
+    assert!(asset_args[1].ends_with("sample-cli.exe"));
+    assert!(asset_args[2].ends_with(&format!("sample-cli-v{pkg_ver}-linux-x86_64.tar.gz")));
+    assert!(asset_args[3].ends_with("sample-cli-linux-x86_64"));
+    assert!(asset_args[4].ends_with(&format!("sample-cli-v{pkg_ver}-linux-aarch64.tar.gz")));
+    assert!(asset_args[5].ends_with("sample-cli-linux-aarch64"));
+    assert!(asset_args[6].ends_with("SHA256SUMS.txt"));
 }

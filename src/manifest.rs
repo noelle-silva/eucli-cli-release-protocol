@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::common::{is_safe_id, normalize_relative_path, normalize_single_filename};
+use crate::common::{
+    is_safe_id, normalize_relative_path, normalize_single_filename, TargetPlatform,
+};
 use crate::error::{CliReleaseError, Result};
 
 /// Default manifest file name.
@@ -36,7 +38,7 @@ const MANIFEST_ALLOWED_KEYS: [&str; 7] = [
     "verify",
     "build",
 ];
-const PACKAGE_ALLOWED_KEYS: [&str; 2] = ["windowsExecutable", "include"];
+const PACKAGE_ALLOWED_KEYS: [&str; 3] = ["windowsExecutable", "linuxExecutable", "include"];
 const VERIFY_ALLOWED_KEYS: [&str; 2] = ["versionArgs", "skipVersionProbe"];
 const BUILD_ALLOWED_KEYS: [&str; 2] = ["action", "cleanupAction"];
 
@@ -52,8 +54,12 @@ pub struct ManifestFacts {
     pub description: String,
     /// Relative path from repository root to a `.json` or `.toml` version file.
     pub version_source: String,
-    /// Single-segment Windows executable name ending with `.exe`.
-    pub windows_executable: String,
+    /// Optional single-segment Windows executable name ending with `.exe`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub windows_executable: Option<String>,
+    /// Optional single-segment Linux executable name (must not end with `.exe`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linux_executable: Option<String>,
     /// Optional extra files (relative to repository root) bundled into the ZIP.
     pub include: Vec<String>,
     /// Arguments passed to the packaged executable to probe its version.
@@ -65,6 +71,26 @@ pub struct ManifestFacts {
     /// Optional default `eucli-run` cleanup action declared by the repository.
     /// `Some("")` explicitly disables cleanup.
     pub cleanup_action: Option<String>,
+}
+
+impl ManifestFacts {
+    /// Return the internal packaged executable name for `platform`, or an error
+    /// if the manifest does not declare support for that platform family.
+    pub fn executable_for(&self, platform: TargetPlatform) -> Result<&str> {
+        if platform.is_windows() {
+            self.windows_executable.as_deref().ok_or_else(|| {
+                CliReleaseError::Manifest(format!(
+                    "CLI 清单未声明 package.windowsExecutable，无法处理目标平台 {platform}"
+                ))
+            })
+        } else {
+            self.linux_executable.as_deref().ok_or_else(|| {
+                CliReleaseError::Manifest(format!(
+                    "CLI 清单未声明 package.linuxExecutable，无法处理目标平台 {platform}"
+                ))
+            })
+        }
+    }
 }
 
 /// Locate the `eucli-cli.json` manifest file under `repo_dir`.
@@ -150,15 +176,45 @@ pub fn parse_manifest_facts(raw: &Value) -> Result<ManifestFacts> {
         .ok_or_else(|| CliReleaseError::Manifest("CLI 清单缺少合法的 package 对象".to_string()))?;
     reject_unknown_keys(package_obj, &PACKAGE_ALLOWED_KEYS, "package")?;
 
-    let raw_exe = required_string(package_obj, "windowsExecutable")?;
-    let windows_executable = normalize_single_filename(&raw_exe, "package.windowsExecutable")?;
-    if !windows_executable.to_ascii_lowercase().ends_with(".exe") {
-        return Err(CliReleaseError::Manifest(format!(
-            "package.windowsExecutable 必须以 .exe 结尾：{windows_executable}"
-        )));
+    let windows_executable = match package_obj.get("windowsExecutable") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let raw_exe = expect_non_empty_string(value, "package.windowsExecutable")?;
+            let normalized = normalize_single_filename(&raw_exe, "package.windowsExecutable")?;
+            if !normalized.to_ascii_lowercase().ends_with(".exe") {
+                return Err(CliReleaseError::Manifest(format!(
+                    "package.windowsExecutable 必须以 .exe 结尾：{normalized}"
+                )));
+            }
+            Some(normalized)
+        }
+    };
+
+    let linux_executable = match package_obj.get("linuxExecutable") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let raw_exe = expect_non_empty_string(value, "package.linuxExecutable")?;
+            let normalized = normalize_single_filename(&raw_exe, "package.linuxExecutable")?;
+            if normalized.to_ascii_lowercase().ends_with(".exe") {
+                return Err(CliReleaseError::Manifest(format!(
+                    "package.linuxExecutable 不允许以 .exe 结尾：{normalized}"
+                )));
+            }
+            Some(normalized)
+        }
+    };
+
+    if windows_executable.is_none() && linux_executable.is_none() {
+        return Err(CliReleaseError::Manifest(
+            "package 至少需要声明 windowsExecutable 或 linuxExecutable 之一".to_string(),
+        ));
     }
 
-    let include = parse_include_list(package_obj.get("include"), &windows_executable)?;
+    let include = parse_include_list(
+        package_obj.get("include"),
+        windows_executable.as_deref(),
+        linux_executable.as_deref(),
+    )?;
     let (version_args, skip_version_probe) = parse_verify_section(object.get("verify"))?;
     let (build_action, cleanup_action) = parse_build_section(object.get("build"))?;
 
@@ -168,6 +224,7 @@ pub fn parse_manifest_facts(raw: &Value) -> Result<ManifestFacts> {
         description,
         version_source,
         windows_executable,
+        linux_executable,
         include,
         version_args,
         skip_version_probe,
@@ -176,7 +233,11 @@ pub fn parse_manifest_facts(raw: &Value) -> Result<ManifestFacts> {
     })
 }
 
-fn parse_include_list(value: Option<&Value>, windows_executable: &str) -> Result<Vec<String>> {
+fn parse_include_list(
+    value: Option<&Value>,
+    windows_executable: Option<&str>,
+    linux_executable: Option<&str>,
+) -> Result<Vec<String>> {
     let items = match value {
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(Value::Array(items)) => items,
@@ -187,7 +248,8 @@ fn parse_include_list(value: Option<&Value>, windows_executable: &str) -> Result
         }
     };
 
-    let exe_lower = windows_executable.to_ascii_lowercase();
+    let win_lower = windows_executable.map(str::to_ascii_lowercase);
+    let linux_lower = linux_executable.map(str::to_ascii_lowercase);
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut result: Vec<String> = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
@@ -195,9 +257,14 @@ fn parse_include_list(value: Option<&Value>, windows_executable: &str) -> Result
         let text = expect_non_empty_string(item, &field)?;
         let normalized = normalize_relative_path(&text, &field)?;
         let lower = normalized.to_ascii_lowercase();
-        if lower == exe_lower {
+        if win_lower.as_deref() == Some(lower.as_str()) {
             return Err(CliReleaseError::Manifest(format!(
                 "{field} 与 package.windowsExecutable 冲突：{normalized}"
+            )));
+        }
+        if linux_lower.as_deref() == Some(lower.as_str()) {
+            return Err(CliReleaseError::Manifest(format!(
+                "{field} 与 package.linuxExecutable 冲突：{normalized}"
             )));
         }
         if !seen.insert(lower) {
@@ -339,7 +406,11 @@ mod tests {
         let facts = parse_manifest_facts(&raw).unwrap();
         assert_eq!(facts.id, "eucli-recycle");
         assert_eq!(facts.name, "eucli-recycle");
-        assert_eq!(facts.windows_executable, "eucli-recycle.exe");
+        assert_eq!(
+            facts.windows_executable.as_deref(),
+            Some("eucli-recycle.exe")
+        );
+        assert!(facts.linux_executable.is_none());
         assert!(facts.include.is_empty());
         assert_eq!(facts.version_args, vec!["--version"]);
         assert!(!facts.skip_version_probe);
@@ -356,6 +427,7 @@ mod tests {
             "versionSource": "release.json",
             "package": {
                 "windowsExecutable": "eucli-cf.exe",
+                "linuxExecutable": "eucli-cf",
                 "include": ["README.md", "docs/GUIDE.md"]
             },
             "verify": {
@@ -369,6 +441,8 @@ mod tests {
         });
         let facts = parse_manifest_facts(&raw).unwrap();
         assert_eq!(facts.name, "Eucli Code Factory CLI");
+        assert_eq!(facts.windows_executable.as_deref(), Some("eucli-cf.exe"));
+        assert_eq!(facts.linux_executable.as_deref(), Some("eucli-cf"));
         assert_eq!(facts.include, vec!["README.md", "docs/GUIDE.md"]);
         assert_eq!(facts.version_args, vec!["version"]);
         assert_eq!(facts.build_action.as_deref(), Some("package-cli"));

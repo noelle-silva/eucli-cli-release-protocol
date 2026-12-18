@@ -8,9 +8,11 @@
 use std::cmp::Ordering;
 use std::env;
 use std::ffi::OsStr;
+use std::fmt;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -20,8 +22,126 @@ use crate::error::{CliReleaseError, Result};
 /// Fixed target suffix used in standardized Windows x86_64 CLI archives.
 pub const WINDOWS_X64_ARCHIVE_SUFFIX: &str = "windows-x86_64";
 
+/// Fixed target suffix used in standardized Linux x86_64 CLI archives.
+pub const LINUX_X64_ARCHIVE_SUFFIX: &str = "linux-x86_64";
+
+/// Fixed target suffix used in standardized Linux aarch64 CLI archives.
+pub const LINUX_AARCH64_ARCHIVE_SUFFIX: &str = "linux-aarch64";
+
 /// Standard checksum manifest file name inside every CLI release bundle.
 pub const CHECKSUMS_FILE_NAME: &str = "SHA256SUMS.txt";
+
+/// Supported target platforms for the `eucli-cli` release channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum TargetPlatform {
+    /// Windows x86_64 (`.zip` + standalone `<exe>.exe`).
+    #[serde(rename = "windows-x86_64")]
+    WindowsX86_64,
+    /// Linux x86_64 (`.tar.gz` + standalone `<exe>-linux-x86_64`).
+    #[serde(rename = "linux-x86_64")]
+    LinuxX86_64,
+    /// Linux ARM64 / aarch64 (`.tar.gz` + standalone `<exe>-linux-aarch64`).
+    #[serde(rename = "linux-aarch64")]
+    LinuxAarch64,
+}
+
+impl TargetPlatform {
+    /// All supported platforms in canonical ordering.
+    pub const ALL: [TargetPlatform; 3] = [
+        TargetPlatform::WindowsX86_64,
+        TargetPlatform::LinuxX86_64,
+        TargetPlatform::LinuxAarch64,
+    ];
+
+    /// Canonical string identifier for this platform.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TargetPlatform::WindowsX86_64 => WINDOWS_X64_ARCHIVE_SUFFIX,
+            TargetPlatform::LinuxX86_64 => LINUX_X64_ARCHIVE_SUFFIX,
+            TargetPlatform::LinuxAarch64 => LINUX_AARCH64_ARCHIVE_SUFFIX,
+        }
+    }
+
+    /// Detect the target platform matching the current host OS and CPU architecture.
+    pub fn host() -> Option<TargetPlatform> {
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        {
+            Some(TargetPlatform::WindowsX86_64)
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            Some(TargetPlatform::LinuxX86_64)
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            Some(TargetPlatform::LinuxAarch64)
+        }
+        #[cfg(not(any(
+            all(target_os = "windows", target_arch = "x86_64"),
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "linux", target_arch = "aarch64")
+        )))]
+        {
+            None
+        }
+    }
+
+    /// Whether this target uses Windows packaging conventions (`.zip`).
+    pub fn is_windows(self) -> bool {
+        matches!(self, TargetPlatform::WindowsX86_64)
+    }
+
+    /// Whether this target uses Linux packaging conventions (`.tar.gz`).
+    pub fn is_linux(self) -> bool {
+        matches!(
+            self,
+            TargetPlatform::LinuxX86_64 | TargetPlatform::LinuxAarch64
+        )
+    }
+
+    /// Standardized archive file name for this platform:
+    /// - Windows: `<id>-v<version>-windows-x86_64.zip`
+    /// - Linux: `<id>-v<version>-<platform>.tar.gz`
+    pub fn archive_name(self, id: &str, version: &str) -> String {
+        if self.is_windows() {
+            format!("{id}-v{version}-{}.zip", self.as_str())
+        } else {
+            format!("{id}-v{version}-{}.tar.gz", self.as_str())
+        }
+    }
+
+    /// Standalone executable asset file name inside the release bundle:
+    /// - Windows: `<windowsExecutable>` (preserved verbatim for backward compatibility)
+    /// - Linux: `<linuxExecutable>-<platform>` (avoids name collision between x86_64 and aarch64)
+    pub fn standalone_executable_name(self, internal_exe_name: &str) -> String {
+        if self.is_windows() {
+            internal_exe_name.to_string()
+        } else {
+            format!("{internal_exe_name}-{}", self.as_str())
+        }
+    }
+}
+
+impl fmt::Display for TargetPlatform {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for TargetPlatform {
+    type Err = CliReleaseError;
+
+    fn from_str(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "windows-x86_64" | "windows-x64" => Ok(TargetPlatform::WindowsX86_64),
+            "linux-x86_64" | "linux-x64" | "linux-amd64" => Ok(TargetPlatform::LinuxX86_64),
+            "linux-aarch64" | "linux-arm64" => Ok(TargetPlatform::LinuxAarch64),
+            other => Err(CliReleaseError::Validation(format!(
+                "不支持的目标平台：{other}（支持：windows-x86_64、linux-x86_64、linux-aarch64）"
+            ))),
+        }
+    }
+}
 
 /// Facts about a packaged artifact file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,9 +202,10 @@ fn compare_numeric_segment(left: &str, right: &str) -> Ordering {
     left.len().cmp(&right.len()).then_with(|| left.cmp(right))
 }
 
-/// Standard archive file name for a CLI tool: `<id>-v<version>-windows-x86_64.zip`.
+/// Standard archive file name for a Windows x86_64 CLI tool:
+/// `<id>-v<version>-windows-x86_64.zip`.
 pub fn standard_archive_name(id: &str, version: &str) -> String {
-    format!("{id}-v{version}-{WINDOWS_X64_ARCHIVE_SUFFIX}.zip")
+    TargetPlatform::WindowsX86_64.archive_name(id, version)
 }
 
 /// Normalize a manifest-declared relative path to forward slashes.

@@ -8,16 +8,17 @@ use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use clap::{ArgGroup, Args, Parser, Subcommand};
 use serde_json::Value;
 
 use crate::catalog;
-use crate::common::{self, is_safe_id};
+use crate::common::{self, is_safe_id, TargetPlatform};
 use crate::config::{self, CliConfig};
 use crate::error::{CliReleaseError, Result};
 use crate::manifest::{self, ManifestFacts, DEFAULT_BUILD_ACTION, DEFAULT_CLEANUP_ACTION};
-use crate::packager;
+use crate::packager::{self, PlatformInput};
 use crate::runner::{
     self, CliEucliReleaseClient, CliEucliRunClient, EucliReleaseClient, EucliRunClient,
     ReleasePublishRequest, ReleaseUnpublishRequest,
@@ -51,7 +52,7 @@ where
 #[command(
     name = "eucli-cli-release-protocol",
     version,
-    about = "Eucli CLI 通道发布协议工具：统一三件套封装、离线校验（含版本自检）与发布事务编排"
+    about = "Eucli CLI 通道发布协议工具：统一多平台产物封装、离线校验（含本机版本自检）与发布事务编排"
 )]
 struct Cli {
     #[command(flatten)]
@@ -82,11 +83,11 @@ enum Command {
     /// 查看或修改便携配置
     #[command(subcommand)]
     Config(ConfigAction),
-    /// 把原始可执行程序或压缩包封装成标准三件套（exe + windows-x86_64.zip + SHA256SUMS.txt）
+    /// 把原始可执行程序或压缩包封装成标准单平台/多平台发布包（各平台压缩包 + 独立可执行程序 + 统一 SHA256SUMS.txt）
     Pack(PackArgs),
-    /// 离线校验标准 CLI 发布三件套（含版本探测）
+    /// 离线校验标准 CLI 发布包（含本机平台版本探测）
     Verify(VerifyArgs),
-    /// 校验并发布标准 CLI 三件套（先离线校验，再委托 eucli-release）
+    /// 校验并发布标准 CLI 发布包（先离线校验，再委托 eucli-release）
     #[command(after_help = "\
 发布模式说明：
   1. 主分支一键发布（经 eucli-run 登记目录构建）：
@@ -156,9 +157,23 @@ struct RepoSourceArgs {
 struct PackArgs {
     #[command(flatten)]
     source: RepoSourceArgs,
-    /// 编译产出的可执行程序（.exe）或包含该可执行程序的原始压缩包（.zip）
-    #[arg(long, value_name = "EXE_OR_ZIP")]
-    input: PathBuf,
+    /// 单平台输入：编译产出的可执行程序或原始压缩包（.zip / .tar.gz），默认按 windows-x86_64 封装，可配合 --platform 指定平台
+    #[arg(
+        long,
+        value_name = "EXE_OR_ARCHIVE",
+        conflicts_with = "platform_inputs"
+    )]
+    input: Option<PathBuf>,
+    /// 配合 --input 使用的目标平台（windows-x86_64 / linux-x86_64 / linux-aarch64；默认 windows-x86_64）
+    #[arg(long, value_name = "TARGET", requires = "input")]
+    platform: Option<String>,
+    /// 多平台输入（可重复）：格式为 <TARGET>=<PATH>，如 windows-x86_64=dist/app.exe、linux-x86_64=dist/app-x64、linux-aarch64=dist/app-arm64
+    #[arg(
+        long = "platform-input",
+        value_name = "TARGET=PATH",
+        conflicts_with = "input"
+    )]
+    platform_inputs: Vec<String>,
     /// 输出目录（默认 <cli_out_dir>/<id>/v<version> 或 <配置目录>/dist/<id>/v<version>）
     #[arg(long = "out-dir", value_name = "DIR")]
     out_dir: Option<PathBuf>,
@@ -372,7 +387,45 @@ fn run_config(session: &Session, action: ConfigAction) -> Result<i32> {
     }
 }
 
+fn parse_pack_inputs(args: &PackArgs) -> Result<Vec<PlatformInput>> {
+    if !args.platform_inputs.is_empty() {
+        let mut parsed = Vec::with_capacity(args.platform_inputs.len());
+        for raw in &args.platform_inputs {
+            let (target_str, path_str) = raw.split_once('=').ok_or_else(|| {
+                CliReleaseError::Validation(format!(
+                    "--platform-input 格式无效（期望 <TARGET>=<PATH>）：{raw}"
+                ))
+            })?;
+            let platform = TargetPlatform::from_str(target_str)?;
+            let trimmed_path = path_str.trim();
+            if trimmed_path.is_empty() {
+                return Err(CliReleaseError::Validation(format!(
+                    "--platform-input 缺少文件路径：{raw}"
+                )));
+            }
+            parsed.push(PlatformInput {
+                platform,
+                input_path: PathBuf::from(trimmed_path),
+            });
+        }
+        return Ok(parsed);
+    }
+
+    let input_path = args.input.clone().ok_or_else(|| {
+        CliReleaseError::Validation("必须提供 --input 或至少一个 --platform-input".to_string())
+    })?;
+    let platform = match args.platform.as_deref() {
+        Some(raw) => TargetPlatform::from_str(raw)?,
+        None => TargetPlatform::WindowsX86_64,
+    };
+    Ok(vec![PlatformInput {
+        platform,
+        input_path,
+    }])
+}
+
 fn run_pack(session: &Session, args: &PackArgs) -> Result<i32> {
+    let inputs = parse_pack_inputs(args)?;
     let repo_dir =
         session.resolve_repo_dir(args.source.repo_dir.as_deref(), args.source.repo.as_deref())?;
     let (_, facts) = manifest::load_manifest_facts(&repo_dir, args.source.manifest.as_deref())?;
@@ -381,27 +434,33 @@ fn run_pack(session: &Session, args: &PackArgs) -> Result<i32> {
         Some(dir) => dir.clone(),
         None => session.default_bundle_out_dir(&facts.id, &version)?,
     };
-    let result = packager::pack_cli_bundle_with_facts(&repo_dir, &facts, &args.input, &out_dir)?;
+    let result =
+        packager::pack_cli_bundle_platforms_with_facts(&repo_dir, &facts, &inputs, &out_dir)?;
     if args.json {
         print_json(&result)?;
     } else {
         let mut out = String::new();
         let _ = writeln!(
             out,
-            "已生成 CLI 标准三件套：{} v{}",
-            result.id, result.version
+            "已生成 CLI 发布包（{} 个平台）：{} v{}",
+            result.platforms.len(),
+            result.id,
+            result.version
         );
         let _ = writeln!(out, "目录：{}", result.bundle_dir.display());
-        let _ = writeln!(
-            out,
-            "压缩包：{}（{} 字节，sha256: {}）",
-            result.archive.file_name, result.archive.size_bytes, result.archive.sha256
-        );
-        let _ = writeln!(
-            out,
-            "程序：{}（{} 字节，sha256: {}）",
-            result.executable.file_name, result.executable.size_bytes, result.executable.sha256
-        );
+        for item in &result.platforms {
+            let _ = writeln!(out, "[{}]", item.platform);
+            let _ = writeln!(
+                out,
+                "  压缩包：{}（{} 字节，sha256: {}）",
+                item.archive.file_name, item.archive.size_bytes, item.archive.sha256
+            );
+            let _ = writeln!(
+                out,
+                "  程序：{}（{} 字节，sha256: {}）",
+                item.executable.file_name, item.executable.size_bytes, item.executable.sha256
+            );
+        }
         let _ = writeln!(
             out,
             "校验清单：{}（{} 字节，sha256: {}）",
@@ -591,16 +650,19 @@ fn publish_cli_bundle(
             facts.id, verified.version, session.target
         );
         let _ = writeln!(out, "产物目录：{}", verified.bundle_dir.display());
-        let _ = writeln!(
-            out,
-            "压缩包：{}（sha256: {}）",
-            verified.archive.file_name, verified.archive.sha256
-        );
-        let _ = writeln!(
-            out,
-            "程序：{}（sha256: {}）",
-            verified.executable.file_name, verified.executable.sha256
-        );
+        for item in &verified.platforms {
+            let _ = writeln!(out, "[{}]", item.platform);
+            let _ = writeln!(
+                out,
+                "  压缩包：{}（sha256: {}）",
+                item.archive.file_name, item.archive.sha256
+            );
+            let _ = writeln!(
+                out,
+                "  程序：{}（sha256: {}）",
+                item.executable.file_name, item.executable.sha256
+            );
+        }
         let _ = writeln!(
             out,
             "校验清单：{}（sha256: {}）",
