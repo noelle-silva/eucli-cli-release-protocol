@@ -53,6 +53,7 @@ cli_out_dir = "cli-bundles"
   "versionSource": "Cargo.toml",
   "package": {
     "windowsExecutable": "eucli-recycle.exe",
+    "linuxExecutable": "eucli-recycle",
     "include": ["README.md", "SPEC.md"]
   },
   "verify": {
@@ -72,20 +73,26 @@ cli_out_dir = "cli-bundles"
 | `name` | 否 | 展示名，省略时回退为 `id`。 |
 | `description` | 是 | 工具说明，写入远程目录。 |
 | `versionSource` | 是 | 版本来源的相对路径，支持 `.json`（顶层 `version`）与 `.toml`（如 `Cargo.toml` 的 `[package].version`），要求严格 `x.y.z`。 |
-| `package.windowsExecutable` | 是 | 单段文件名，必须以 `.exe` 结尾。 |
+| `package.windowsExecutable` | 条件必填 | Windows 单段文件名，必须以 `.exe` 结尾（与 `linuxExecutable` 至少声明其一）。 |
+| `package.linuxExecutable` | 条件必填 | Linux 单段文件名，不能以 `.exe` 结尾（用于 `linux-x86_64` 与 `linux-aarch64` 打包）。 |
 | `package.include` | 否 | 随可执行程序一起打入压缩包的额外文件相对路径数组（如 `README.md`）。 |
 | `verify.versionArgs` | 否 | 版本探测参数，默认 `["--version"]`（例如 Go CLI 可配 `["version"]`）。 |
 | `verify.skipVersionProbe` | 否 | 是否跳过运行程序做版本探测，默认 `false`。 |
 | `build.action` | 否 | `--build` 时默认调用的 `eucli-run` 动作名，省略时回退 `package-cli`。 |
 | `build.cleanupAction` | 否 | `--build` 结束后的默认收尾动作名，省略时回退 `package-cli-cleanup`；设为 `""` 禁用。 |
 
-## 标准三件套产出
+## 标准多平台产物
 
-`pack` 接受编译好的 `.exe` 或包含该 `.exe` 的原始 `.zip`，输出到 `<out_root>/<id>/v<version>/`：
+`pack` 支持单平台或多平台封装（目标平台：`windows-x86_64`、`linux-x86_64`、`linux-aarch64`），接受原始可执行程序或 `.zip` / `.tar.gz` 压缩包，输出到 `<out_root>/<id>/v<version>/`：
 
-1. `<id>-v<version>-windows-x86_64.zip`：确定性 Deflate 压缩包（含 `<windowsExecutable>` 及 `package.include` 文件，固定时间戳、路径升序）。
-2. `<windowsExecutable>`：独立可执行文件（与压缩包内二进制完全一致）。
-3. `SHA256SUMS.txt`：LF 换行、小写十六进制 SHA-256 校验清单（依次记录压缩包与独立可执行文件）。
+1. **`windows-x86_64`**（与 v0.1 100% 兼容）：
+   - `<id>-v<version>-windows-x86_64.zip`：确定性 Deflate 压缩包（含 `<windowsExecutable>` 及 `package.include` 文件，固定时间戳、路径升序）。
+   - `<windowsExecutable>`：独立可执行文件（与压缩包内二进制完全一致）。
+2. **`linux-x86_64` / `linux-aarch64`**：
+   - `<id>-v<version>-<platform>.tar.gz`：确定性 gzip tar 压缩包（内含 `0o755` 权限的 `<linuxExecutable>` 及 `package.include` 文件）。
+   - `<linuxExecutable>-<platform>`：独立可执行文件（避免多架构二进制在同一次 Release 中重名）。
+3. **统一校验清单**：
+   - `SHA256SUMS.txt`：LF 换行、小写十六进制 SHA-256 校验清单（按规范平台顺序依次记录所有压缩包与独立可执行文件）。
 
 ## 命令一览
 
@@ -109,8 +116,16 @@ eucli-cli-release-protocol config set [--default-target <T>] \
 ### `pack`
 
 ```text
+# 单平台（默认 windows-x86_64，兼容旧用法；可用 --platform 指定 linux-x86_64 / linux-aarch64）
 eucli-cli-release-protocol pack (--repo-dir <DIR> | --repo <ID>) [--manifest <PATH>] \
-    --input <EXE_OR_ZIP> [--out-dir <DIR>] [--json]
+    [--platform <TARGET>] --input <EXE_OR_ARCHIVE> [--out-dir <DIR>] [--json]
+
+# 多平台一次性封包（生成统一 SHA256SUMS.txt）
+eucli-cli-release-protocol pack (--repo-dir <DIR> | --repo <ID>) [--manifest <PATH>] \
+    --platform-input windows-x86_64=<WIN_EXE> \
+    --platform-input linux-x86_64=<LINUX_X64_BIN> \
+    --platform-input linux-aarch64=<LINUX_ARM64_BIN> \
+    [--out-dir <DIR>] [--json]
 ```
 
 ### `verify`
@@ -122,11 +137,11 @@ eucli-cli-release-protocol verify (--repo-dir <DIR> | --repo <ID>) [--manifest <
 
 按顺序执行 5 项离线检查，首个失败即中止：
 
-1. `bundle-files`：三件套文件均存在且非空。
-2. `archive-contents`：压缩包安全解包，内含的 `<windowsExecutable>` 与独立可执行文件字节一致，且所有 `package.include` 文件与源码一致。
-3. `checksums`：`SHA256SUMS.txt` 格式正确，条目与压缩包及独立程序摘要完全匹配。
-4. `executable-version`：以 `verify.versionArgs` 运行独立可执行文件，退出码必须为 0 且输出包含精确版本号。
-5. `catalog-entry`（提供 `--catalog` 时）：核对本地 `catalog.json` 中对应条目的 `version`、`tag` 与 3 个资产的 `sha256`、`sizeBytes`。
+1. `bundle-files`：自动发现产物目录中所有已封装的目标平台，确认每个平台压缩包与独立程序成对存在且非空，以及 `SHA256SUMS.txt` 完整。
+2. `archive-contents`：安全解包 `.zip` / `.tar.gz`，确认包内可执行文件与独立程序字节一致（`.tar.gz` 额外核验 `+x` 权限位），且所有 `package.include` 文件与源码一致。
+3. `checksums`：`SHA256SUMS.txt` 格式正确，条目与所有已封装平台的压缩包及独立程序摘要完全匹配。
+4. `executable-version`：对匹配当前宿主机平台的可执行文件执行 `verify.versionArgs`（要求退出码为 0 且输出包含精确版本号）；非本机架构产物自动标记跳过。
+5. `catalog-entry`（提供 `--catalog` 时）：核对本地 `catalog.json` 中对应条目的 `version`、`tag` 与全部资产的 `sha256`、`sizeBytes`。
 
 ### `publish`
 
