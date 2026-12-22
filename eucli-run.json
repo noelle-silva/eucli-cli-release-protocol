@@ -5,6 +5,8 @@
     "test": "cargo test",
     "fmt-check": "cargo fmt --check",
     "clippy": "cargo clippy --all-targets -- -D warnings",
-    "version": "cargo run --quiet -- --version"
+    "version": "cargo run --quiet -- --version",
+    "ci-status": "gh run list --limit 5",
+    "ci-watch": "gh run watch --interval 30 --exit-status"
   }
 }
