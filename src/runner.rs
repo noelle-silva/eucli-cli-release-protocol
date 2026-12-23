@@ -15,15 +15,28 @@ use crate::error::{CliReleaseError, Result};
 const DEFAULT_RUN_BIN: &str = "eucli-run";
 const DEFAULT_RELEASE_BIN: &str = "eucli-release";
 
-/// A multi-asset `eucli-release publish` invocation.
+const CLI_TAG_TEMPLATE: &str = "{id}-v{version}";
+const CLI_INDEX_MODE: &str = "aggregate-array";
+const CLI_ARRAY_FIELD: &str = "tools";
+const CLI_ID_FIELD: &str = "id";
+const CLI_VERSION_FIELD: &str = "version";
+const CLI_SORT_BY: &str = "id";
+const CLI_TIMESTAMP_FIELD: &str = "generatedAt";
+const CLI_HISTORY_FIELD: &str = "versions";
+
+/// A multi-asset stateless `eucli-release publish` invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleasePublishRequest {
     /// Resolved `eucli-release` executable (empty means resolve default from PATH).
     pub release_bin: String,
-    /// Optional explicit `eucli-release` config path.
-    pub release_config: Option<PathBuf>,
-    /// Release target name (e.g. `eucli-cli`).
-    pub target: String,
+    /// GitHub repository (`owner/repo`) where the GitHub Release and assets are uploaded.
+    pub release_repo: String,
+    /// Channel index GitHub repository (`owner/repo`).
+    pub index_repo: String,
+    /// Channel index repository branch.
+    pub index_branch: String,
+    /// Relative path to the index file inside `index_repo`.
+    pub index_file: String,
     /// CLI id.
     pub id: String,
     /// CLI strict `x.y.z` version.
@@ -42,15 +55,17 @@ pub struct ReleasePublishRequest {
     pub dry_run: bool,
 }
 
-/// A `eucli-release unpublish` invocation.
+/// A stateless `eucli-release unpublish` invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseUnpublishRequest {
     /// Resolved `eucli-release` executable.
     pub release_bin: String,
-    /// Optional explicit `eucli-release` config path.
-    pub release_config: Option<PathBuf>,
-    /// Release target name.
-    pub target: String,
+    /// Channel index GitHub repository (`owner/repo`).
+    pub index_repo: String,
+    /// Channel index repository branch.
+    pub index_branch: String,
+    /// Relative path to the index file inside `index_repo`.
+    pub index_file: String,
     /// CLI id.
     pub id: String,
     /// Whether to run without mutating remote state.
@@ -272,54 +287,101 @@ impl CliEucliReleaseClient {
 impl EucliReleaseClient for CliEucliReleaseClient {
     fn publish(&self, request: &ReleasePublishRequest) -> Result<Value> {
         let executable = resolve_bin(Some(&request.release_bin), DEFAULT_RELEASE_BIN)?;
-        let action = "publish";
-        let mut args: Vec<OsString> = Vec::new();
-        push_release_config_arg(&mut args, request.release_config.as_deref());
-        args.push("--target".into());
-        args.push(request.target.as_str().into());
-        args.push("publish".into());
-        args.push("--id".into());
-        args.push(request.id.as_str().into());
-        args.push("--version".into());
-        args.push(request.version.as_str().into());
-        args.push("--name".into());
-        args.push(request.name.as_str().into());
-        args.push("--description".into());
-        args.push(request.description.as_str().into());
-        for asset in &request.assets {
-            args.push("--asset".into());
-            args.push(asset.as_os_str().to_owned());
-        }
-        args.push("--entry".into());
-        args.push(request.entry_json_path.as_os_str().to_owned());
-        if request.force {
-            args.push("--force".into());
-        }
-        if request.dry_run {
-            args.push("--dry-run".into());
-        }
-        args.push("--json".into());
-
-        run_json_success(&executable, &args, DEFAULT_RELEASE_BIN, action)
+        let args = build_publish_args(request);
+        run_json_success(&executable, &args, DEFAULT_RELEASE_BIN, "publish")
     }
 
     fn unpublish(&self, request: &ReleaseUnpublishRequest) -> Result<Value> {
         let executable = resolve_bin(Some(&request.release_bin), DEFAULT_RELEASE_BIN)?;
-        let action = "unpublish";
-        let mut args: Vec<OsString> = Vec::new();
-        push_release_config_arg(&mut args, request.release_config.as_deref());
-        args.push("--target".into());
-        args.push(request.target.as_str().into());
-        args.push("unpublish".into());
-        args.push("--id".into());
-        args.push(request.id.as_str().into());
-        if request.dry_run {
-            args.push("--dry-run".into());
-        }
-        args.push("--json".into());
-
-        run_json_success(&executable, &args, DEFAULT_RELEASE_BIN, action)
+        let args = build_unpublish_args(request);
+        run_json_success(&executable, &args, DEFAULT_RELEASE_BIN, "unpublish")
     }
+}
+
+/// Build the exact stateless CLI arguments forwarded to `eucli-release publish`.
+pub fn build_publish_args(request: &ReleasePublishRequest) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![
+        "publish".into(),
+        "--release-repo".into(),
+        request.release_repo.as_str().into(),
+        "--tag-template".into(),
+        CLI_TAG_TEMPLATE.into(),
+        "--id".into(),
+        request.id.as_str().into(),
+        "--version".into(),
+        request.version.as_str().into(),
+        "--name".into(),
+        request.name.as_str().into(),
+        "--description".into(),
+        request.description.as_str().into(),
+    ];
+    for asset in &request.assets {
+        args.push("--asset".into());
+        args.push(asset.as_os_str().to_owned());
+    }
+    args.extend([
+        OsString::from("--entry"),
+        request.entry_json_path.as_os_str().to_owned(),
+        "--index-repo".into(),
+        request.index_repo.as_str().into(),
+        "--index-branch".into(),
+        request.index_branch.as_str().into(),
+        "--index-mode".into(),
+        CLI_INDEX_MODE.into(),
+        "--index-file".into(),
+        request.index_file.as_str().into(),
+        "--array-field".into(),
+        CLI_ARRAY_FIELD.into(),
+        "--id-field".into(),
+        CLI_ID_FIELD.into(),
+        "--version-field".into(),
+        CLI_VERSION_FIELD.into(),
+        "--sort-by".into(),
+        CLI_SORT_BY.into(),
+        "--timestamp-field".into(),
+        CLI_TIMESTAMP_FIELD.into(),
+        "--require-existing-index".into(),
+        "--history-field".into(),
+        CLI_HISTORY_FIELD.into(),
+    ]);
+    if request.force {
+        args.push("--force".into());
+    }
+    if request.dry_run {
+        args.push("--dry-run".into());
+    }
+    args.push("--json".into());
+    args
+}
+
+/// Build the exact stateless CLI arguments forwarded to `eucli-release unpublish`.
+pub fn build_unpublish_args(request: &ReleaseUnpublishRequest) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![
+        "unpublish".into(),
+        "--index-repo".into(),
+        request.index_repo.as_str().into(),
+        "--index-branch".into(),
+        request.index_branch.as_str().into(),
+        "--index-mode".into(),
+        CLI_INDEX_MODE.into(),
+        "--index-file".into(),
+        request.index_file.as_str().into(),
+        "--array-field".into(),
+        CLI_ARRAY_FIELD.into(),
+        "--id-field".into(),
+        CLI_ID_FIELD.into(),
+        "--version-field".into(),
+        CLI_VERSION_FIELD.into(),
+        "--timestamp-field".into(),
+        CLI_TIMESTAMP_FIELD.into(),
+        "--id".into(),
+        request.id.as_str().into(),
+    ];
+    if request.dry_run {
+        args.push("--dry-run".into());
+    }
+    args.push("--json".into());
+    args
 }
 
 fn resolve_bin(configured: Option<&str>, fallback: &str) -> Result<PathBuf> {
@@ -335,13 +397,6 @@ fn push_registry_arg(args: &mut Vec<OsString>, registry_override: Option<&Path>)
     if let Some(registry) = registry_override {
         args.push("--registry".into());
         args.push(registry.as_os_str().to_owned());
-    }
-}
-
-fn push_release_config_arg(args: &mut Vec<OsString>, release_config: Option<&Path>) {
-    if let Some(config) = release_config {
-        args.push("--config".into());
-        args.push(config.as_os_str().to_owned());
     }
 }
 
@@ -441,4 +496,127 @@ fn parse_stdout_json(label: &str, action: &str, output: &Output) -> Result<Value
             "解析 {label} {action} 输出失败：{error}；stdout: {trimmed}"
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn to_strings(args: Vec<OsString>) -> Vec<String> {
+        args.into_iter()
+            .map(|item| item.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn builds_exact_stateless_publish_args() {
+        let request = ReleasePublishRequest {
+            release_bin: String::new(),
+            release_repo: "noelle-silva/eucli-recycle".to_string(),
+            index_repo: "noelle-silva/eucli-cli-release".to_string(),
+            index_branch: "main".to_string(),
+            index_file: "catalog.json".to_string(),
+            id: "eucli-recycle".to_string(),
+            version: "0.2.0".to_string(),
+            name: "eucli-recycle v0.2.0".to_string(),
+            description: "Safe Recycle Bin CLI".to_string(),
+            assets: vec![
+                PathBuf::from("a.zip"),
+                PathBuf::from("eucli-recycle.exe"),
+                PathBuf::from("SHA256SUMS.txt"),
+            ],
+            entry_json_path: PathBuf::from("entry.json"),
+            force: true,
+            dry_run: true,
+        };
+
+        assert_eq!(
+            to_strings(build_publish_args(&request)),
+            vec![
+                "publish",
+                "--release-repo",
+                "noelle-silva/eucli-recycle",
+                "--tag-template",
+                "{id}-v{version}",
+                "--id",
+                "eucli-recycle",
+                "--version",
+                "0.2.0",
+                "--name",
+                "eucli-recycle v0.2.0",
+                "--description",
+                "Safe Recycle Bin CLI",
+                "--asset",
+                "a.zip",
+                "--asset",
+                "eucli-recycle.exe",
+                "--asset",
+                "SHA256SUMS.txt",
+                "--entry",
+                "entry.json",
+                "--index-repo",
+                "noelle-silva/eucli-cli-release",
+                "--index-branch",
+                "main",
+                "--index-mode",
+                "aggregate-array",
+                "--index-file",
+                "catalog.json",
+                "--array-field",
+                "tools",
+                "--id-field",
+                "id",
+                "--version-field",
+                "version",
+                "--sort-by",
+                "id",
+                "--timestamp-field",
+                "generatedAt",
+                "--require-existing-index",
+                "--history-field",
+                "versions",
+                "--force",
+                "--dry-run",
+                "--json",
+            ]
+        );
+    }
+
+    #[test]
+    fn builds_exact_stateless_unpublish_args() {
+        let request = ReleaseUnpublishRequest {
+            release_bin: String::new(),
+            index_repo: "noelle-silva/eucli-cli-release".to_string(),
+            index_branch: "main".to_string(),
+            index_file: "catalog.json".to_string(),
+            id: "eucli-recycle".to_string(),
+            dry_run: false,
+        };
+
+        assert_eq!(
+            to_strings(build_unpublish_args(&request)),
+            vec![
+                "unpublish",
+                "--index-repo",
+                "noelle-silva/eucli-cli-release",
+                "--index-branch",
+                "main",
+                "--index-mode",
+                "aggregate-array",
+                "--index-file",
+                "catalog.json",
+                "--array-field",
+                "tools",
+                "--id-field",
+                "id",
+                "--version-field",
+                "version",
+                "--timestamp-field",
+                "generatedAt",
+                "--id",
+                "eucli-recycle",
+                "--json",
+            ]
+        );
+    }
 }

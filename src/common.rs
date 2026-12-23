@@ -12,6 +12,7 @@ use std::fmt;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
@@ -155,6 +156,164 @@ pub struct ArtifactFacts {
     pub size_bytes: u64,
     /// Lower-case hex SHA-256 digest.
     pub sha256: String,
+}
+
+/// Validate a strict GitHub `owner/repo` slug (without URL scheme or `.git` suffix).
+pub fn validate_github_owner_repo(raw: &str, field: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliReleaseError::Validation(format!(
+            "{field} 不能为空（期望 owner/repo）"
+        )));
+    }
+    if trimmed.contains("://") || trimmed.contains('@') || trimmed.contains(':') {
+        return Err(CliReleaseError::Validation(format!(
+            "{field} 必须是 owner/repo 格式：{trimmed}"
+        )));
+    }
+    parse_owner_repo_segments(trimmed, field)
+}
+
+/// Parse a GitHub repository identifier into canonical `owner/repo` form.
+///
+/// Supports:
+/// - `owner/repo`
+/// - `https://github.com/owner/repo` / `https://github.com/owner/repo.git`
+/// - `git@github.com:owner/repo` / `git@github.com:owner/repo.git`
+/// - `ssh://git@github.com/owner/repo` / `ssh://git@github.com/owner/repo.git`
+pub fn parse_github_owner_repo(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliReleaseError::Validation(
+            "GitHub 仓库标识不能为空（期望 owner/repo 或 GitHub 远程地址）".to_string(),
+        ));
+    }
+    if let Some(slug) = extract_github_remote_slug(trimmed) {
+        return parse_owner_repo_segments(slug, "GitHub 仓库地址");
+    }
+    if trimmed.contains("://") || trimmed.contains('@') || trimmed.contains(':') {
+        return Err(CliReleaseError::Validation(format!(
+            "仅支持 GitHub 仓库地址（支持 owner/repo、https://github.com/owner/repo、git@github.com:owner/repo、ssh://git@github.com/owner/repo）：{trimmed}"
+        )));
+    }
+    parse_owner_repo_segments(trimmed, "GitHub 仓库标识")
+}
+
+/// Resolve `owner/repo` from `git -C <repo_dir> remote get-url origin`.
+///
+/// Fails fast with a clear Chinese error if `repo_dir` has no `origin` remote
+/// or if `origin` does not point to GitHub.
+pub fn resolve_git_origin_repo(repo_dir: &Path) -> Result<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["remote", "get-url", "origin"])
+        .output()
+        .map_err(|error| {
+            CliReleaseError::Runner(format!("执行 git remote get-url origin 失败：{error}"))
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        let suffix = if detail.is_empty() {
+            String::new()
+        } else {
+            format!("：{detail}")
+        };
+        return Err(CliReleaseError::Validation(format!(
+            "无法从仓库 {} 读取 git origin 远程地址（请确认已配置 GitHub origin 或显式指定 --release-repo <OWNER/REPO>）{suffix}",
+            repo_dir.display()
+        )));
+    }
+
+    let remote_url = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if remote_url.is_empty() {
+        return Err(CliReleaseError::Validation(format!(
+            "仓库 {} 的 git origin 远程地址为空（请配置 GitHub origin 或显式指定 --release-repo <OWNER/REPO>）",
+            repo_dir.display()
+        )));
+    }
+
+    let slug = extract_github_remote_slug(&remote_url).ok_or_else(|| {
+        CliReleaseError::Validation(format!(
+            "仓库 {} 的 git origin 不是 GitHub 远程地址（实际：{remote_url}）；仅支持 https://github.com/、git@github.com: 或 ssh://git@github.com/，请改用 GitHub 远程地址或显式指定 --release-repo <OWNER/REPO>",
+            repo_dir.display()
+        ))
+    })?;
+
+    parse_owner_repo_segments(slug, "git origin 远程地址").map_err(|_| {
+        CliReleaseError::Validation(format!(
+            "仓库 {} 的 git origin 不是有效的 GitHub 仓库地址（实际：{remote_url}）；请检查 origin 配置或显式指定 --release-repo <OWNER/REPO>",
+            repo_dir.display()
+        ))
+    })
+}
+
+fn extract_github_remote_slug(trimmed: &str) -> Option<&str> {
+    let rest = strip_ascii_prefix(trimmed, "https://github.com/")
+        .or_else(|| strip_ascii_prefix(trimmed, "ssh://git@github.com/"))
+        .or_else(|| strip_ascii_prefix(trimmed, "git@github.com:"))?;
+    let without_trailing_slash = rest.trim_end_matches('/');
+    Some(strip_git_suffix(without_trailing_slash))
+}
+
+fn strip_ascii_prefix<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    if input.len() >= prefix.len()
+        && input.is_char_boundary(prefix.len())
+        && input[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        Some(&input[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn strip_git_suffix(slug: &str) -> &str {
+    if slug.len() >= 4
+        && slug.is_char_boundary(slug.len() - 4)
+        && slug[slug.len() - 4..].eq_ignore_ascii_case(".git")
+    {
+        &slug[..slug.len() - 4]
+    } else {
+        slug
+    }
+}
+
+fn parse_owner_repo_segments(slug: &str, field: &str) -> Result<String> {
+    let mut parts = slug.split('/');
+    let Some(owner) = parts.next() else {
+        return Err(CliReleaseError::Validation(format!(
+            "{field} 无效（期望 owner/repo）：{slug}"
+        )));
+    };
+    let Some(repo) = parts.next() else {
+        return Err(CliReleaseError::Validation(format!(
+            "{field} 无效（期望 owner/repo）：{slug}"
+        )));
+    };
+    if parts.next().is_some()
+        || !is_valid_github_segment(owner)
+        || !is_valid_github_segment(repo)
+        || owner.starts_with('-')
+        || owner.ends_with('-')
+    {
+        return Err(CliReleaseError::Validation(format!(
+            "{field} 无效（期望 owner/repo）：{slug}"
+        )));
+    }
+    Ok(format!("{owner}/{repo}"))
+}
+
+fn is_valid_github_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && !segment.starts_with('.')
+        && !segment.ends_with('.')
+        && segment.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
+        })
 }
 
 /// Whether `value` is a safe CLI id (`^[A-Za-z0-9_-]+$` after trimming).
@@ -533,5 +692,138 @@ mod tests {
         );
         assert!(normalize_single_filename("bin/eucli-cf.exe", "windowsExecutable").is_err());
         assert!(normalize_single_filename("../eucli-cf.exe", "windowsExecutable").is_err());
+    }
+
+    #[test]
+    fn parse_github_owner_repo_supports_all_github_forms() {
+        assert_eq!(
+            parse_github_owner_repo("noelle-silva/eucli-cli-release").unwrap(),
+            "noelle-silva/eucli-cli-release"
+        );
+        assert_eq!(
+            parse_github_owner_repo("https://github.com/noelle-silva/eucli-recycle").unwrap(),
+            "noelle-silva/eucli-recycle"
+        );
+        assert_eq!(
+            parse_github_owner_repo("https://github.com/noelle-silva/eucli-recycle.git").unwrap(),
+            "noelle-silva/eucli-recycle"
+        );
+        assert_eq!(
+            parse_github_owner_repo("https://github.com/noelle-silva/eucli-recycle/").unwrap(),
+            "noelle-silva/eucli-recycle"
+        );
+        assert_eq!(
+            parse_github_owner_repo("git@github.com:noelle-silva/eucli-recycle").unwrap(),
+            "noelle-silva/eucli-recycle"
+        );
+        assert_eq!(
+            parse_github_owner_repo("git@github.com:noelle-silva/eucli-recycle.git").unwrap(),
+            "noelle-silva/eucli-recycle"
+        );
+        assert_eq!(
+            parse_github_owner_repo("ssh://git@github.com/noelle-silva/eucli-recycle").unwrap(),
+            "noelle-silva/eucli-recycle"
+        );
+        assert_eq!(
+            parse_github_owner_repo("ssh://git@github.com/noelle-silva/eucli-recycle.git").unwrap(),
+            "noelle-silva/eucli-recycle"
+        );
+
+        for invalid in [
+            "",
+            "   ",
+            "only-owner",
+            "owner/repo/extra",
+            "https://gitlab.com/noelle-silva/eucli-recycle.git",
+            "git@gitlab.com:noelle-silva/eucli-recycle.git",
+            "ssh://git@gitlab.com/noelle-silva/eucli-recycle.git",
+            "http://github.com/noelle-silva/eucli-recycle",
+            "owner/..",
+            "-bad/repo",
+            "owner/repo with space",
+        ] {
+            assert!(
+                parse_github_owner_repo(invalid).is_err(),
+                "expected error for {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_git_origin_repo_reads_github_and_rejects_non_github() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+
+        // Not a git repo yet -> fails fast.
+        let err = resolve_git_origin_repo(&repo).unwrap_err().to_string();
+        assert!(err.contains("git origin"), "{err}");
+
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .arg("init")
+            .output()
+            .unwrap()
+            .status
+            .success());
+
+        // Git repo without origin -> fails fast.
+        assert!(resolve_git_origin_repo(&repo).is_err());
+
+        // GitHub HTTPS origin.
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args([
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/noelle-silva/eucli-demo.git",
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert_eq!(
+            resolve_git_origin_repo(&repo).unwrap(),
+            "noelle-silva/eucli-demo"
+        );
+
+        // GitHub SSH origin.
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args([
+                "remote",
+                "set-url",
+                "origin",
+                "git@github.com:noelle-silva/eucli-demo.git",
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert_eq!(
+            resolve_git_origin_repo(&repo).unwrap(),
+            "noelle-silva/eucli-demo"
+        );
+
+        // Non-GitHub origin -> fails fast with clear Chinese message.
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args([
+                "remote",
+                "set-url",
+                "origin",
+                "https://gitlab.com/noelle-silva/eucli-demo.git",
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let err = resolve_git_origin_repo(&repo).unwrap_err().to_string();
+        assert!(err.contains("不是 GitHub 远程地址"), "{err}");
     }
 }

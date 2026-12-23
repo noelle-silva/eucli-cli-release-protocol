@@ -9,10 +9,10 @@ Eucli CLI 通道专用发布协议工具。它持有 **全部** `eucli-cli` 通�
 | 工具 | 职责 |
 | --- | --- |
 | `eucli-run` | 与业务无关的仓库注册表与动作调度：登记目录、解析路径、执行构建与收尾动作。 |
-| `eucli-release` | 与业务无关的发布事务引擎：上传 GitHub Release 资产、按模板更新目录索引仓库、失败回滚、下架删除。 |
-| `eucli-cli-release-protocol` | CLI 通道领域层：三件套封装、离线校验（含版本探测）、构造标准目录条目，然后调用上面两个工具完成实际事务。 |
+| `eucli-release` | 完全无状态的发布事务引擎：把资产上传到指定 GitHub 仓库的 Release、按参数更新指定索引仓库的 JSON 文件、失败回滚、下架删除（本身不维护目标配置）。 |
+| `eucli-cli-release-protocol` | CLI 通道领域层：三件套封装、离线校验（含版本探测）、从源码仓库 `git origin` 解析去中心化发布仓库、构造标准目录条目，然后把完整无状态参数传给 `eucli-release` 完成发布事务。 |
 
-各 CLI 仓库只负责编译出可执行程序（或原始压缩包），**不持有发布逻辑与凭据**。
+各 CLI 仓库只负责编译出可执行程序（或原始压缩包），**不持有发布逻辑与凭据**。去中心化发布模式下，各工具的 GitHub Release 资产默认发布到**工具自身的 GitHub 源码仓库**（由 `git remote get-url origin` 自动解析，也可用 `--release-repo` 覆盖），通道索引仓库（默认 `noelle-silva/eucli-cli-release`）仅负责维护聚合目录 `catalog.json`。
 
 ## 纯便携配置（`config.toml`）
 
@@ -24,7 +24,10 @@ Eucli CLI 通道专用发布协议工具。它持有 **全部** `eucli-cli` 通�
 2. `<可执行文件所在目录>/config.toml`
 
 ```toml
-default_target = "eucli-cli"
+# 通道索引仓库默认值（均可通过命令行全局选项临时覆盖）
+index_repo = "noelle-silva/eucli-cli-release"
+index_branch = "main"
+index_file = "catalog.json"
 # 可选；省略时按 PATH 解析（Windows 上依次探测 .exe / .cmd / .bat）
 eucli_release_bin = "eucli-release"
 eucli_run_bin = "eucli-run"
@@ -101,15 +104,17 @@ cli_out_dir = "cli-bundles"
 | 选项 | 含义 |
 | --- | --- |
 | `--config <PATH>` | 显式配置路径 |
-| `--target <NAME>` | 覆盖配置里的 `default_target`（默认 `eucli-cli`） |
-| `--eucli-release-config <PATH>` | 透传给 `eucli-release --config` |
+| `--index-repo <OWNER/REPO>` | 覆盖通道索引仓库（默认 `noelle-silva/eucli-cli-release`） |
+| `--index-branch <BRANCH>` | 覆盖通道索引分支（默认 `main`） |
+| `--index-file <PATH>` | 覆盖通道索引文件相对路径（默认 `catalog.json`） |
 | `--eucli-run-registry <PATH>` | 透传给 `eucli-run --registry` |
 
 ### `config show [--json]` / `config set`
 
 ```text
 eucli-cli-release-protocol config show [--json]
-eucli-cli-release-protocol config set [--default-target <T>] \
+eucli-cli-release-protocol config set [--index-repo <OWNER/REPO>] \
+    [--index-branch <BRANCH>] [--index-file <PATH>] \
     [--eucli-release-bin <P>] [--eucli-run-bin <P>] [--cli-out-dir <DIR>]
 ```
 
@@ -147,12 +152,12 @@ eucli-cli-release-protocol verify (--repo-dir <DIR> | --repo <ID>) [--manifest <
 
 ```text
 eucli-cli-release-protocol publish (--repo-dir <DIR> | --repo <ID>) [--manifest <PATH>] \
-    [--bundle-dir <DIR>] \
+    [--release-repo <OWNER/REPO>] [--bundle-dir <DIR>] \
     [--build [--build-action <ACTION>] [--cleanup-action <ACTION>] [--out-dir <DIR>]] \
     [--skip-version-probe] [--force] [--dry-run] [--json]
 ```
 
-先本地封装与离线校验，全部通过后再组装统一目录条目模板并调用 `eucli-release publish` 一次上传 3 个资产。
+先本地封装与离线校验，全部通过后解析发布仓库（默认从源码目录执行 `git remote get-url origin` 自动识别 GitHub `owner/repo`，或由 `--release-repo` 显式覆盖），组装统一目录条目模板并调用无状态 `eucli-release publish`：将全部资产上传至工具自身仓库的 GitHub Release（标签模板 `{id}-v{version}`），并按 `aggregate-array` 模式更新通道索引仓库（默认 `noelle-silva/eucli-cli-release` 的 `main` 分支 `catalog.json`）。
 
 #### 主分支发布 vs CF 分支工作树发布
 

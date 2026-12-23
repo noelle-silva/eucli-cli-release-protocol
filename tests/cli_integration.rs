@@ -253,6 +253,26 @@ fn setup_real_versioned_repo(root: &Path, declared_version: &str) -> (PathBuf, P
     (repo_dir, built_exe)
 }
 
+/// Initialize a git repository with the given `origin` remote URL.
+fn init_git_origin(repo_dir: &Path, origin_url: &str) {
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .arg("init")
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["remote", "add", "origin", origin_url])
+        .output()
+        .unwrap()
+        .status
+        .success());
+}
+
 #[test]
 fn config_set_and_show_round_trip() {
     let dir = tempfile::tempdir().unwrap();
@@ -264,8 +284,12 @@ fn config_set_and_show_round_trip() {
             &path_str(&cfg),
             "config",
             "set",
-            "--default-target",
-            "my-cli",
+            "--index-repo",
+            "acme-org/my-cli-index",
+            "--index-branch",
+            "release-index",
+            "--index-file",
+            "channels/catalog.json",
             "--cli-out-dir",
             "bundles",
         ])
@@ -279,7 +303,9 @@ fn config_set_and_show_round_trip() {
         .unwrap();
     assert!(output.status.success());
     let parsed: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(parsed["config"]["default_target"], "my-cli");
+    assert_eq!(parsed["config"]["index_repo"], "acme-org/my-cli-index");
+    assert_eq!(parsed["config"]["index_branch"], "release-index");
+    assert_eq!(parsed["config"]["index_file"], "channels/catalog.json");
     assert_eq!(parsed["config"]["cli_out_dir"], "bundles");
 }
 
@@ -290,6 +316,7 @@ fn pack_verify_and_publish_full_flow_with_real_version_probe() {
     // Our own binary reports its CARGO_PKG_VERSION from Cargo.toml.
     let pkg_ver = env!("CARGO_PKG_VERSION");
     let (repo_dir, built_exe) = setup_real_versioned_repo(dir.path(), pkg_ver);
+    init_git_origin(&repo_dir, "https://github.com/noelle-silva/sample-cli.git");
 
     let release_log = dir.path().join("release.args.log");
     let entry_dump = dir.path().join("dumped_entry.json");
@@ -400,19 +427,57 @@ fn pack_verify_and_publish_full_flow_with_real_version_probe() {
         String::from_utf8_lossy(&pub_out.stderr)
     );
 
-    // Inspect arguments forwarded to eucli-release.
+    // Inspect arguments forwarded to stateless eucli-release.
     let logged_args: Vec<String> = fs::read_to_string(&release_log)
         .unwrap()
         .lines()
         .map(str::to_string)
         .collect();
+    assert_eq!(logged_args.first().map(String::as_str), Some("publish"));
+    assert!(
+        !logged_args
+            .iter()
+            .any(|a| a == "--target" || a == "--config"),
+        "{logged_args:?}"
+    );
     assert!(logged_args
         .windows(2)
-        .any(|w| w == ["--target", "eucli-cli"]));
+        .any(|w| w == ["--release-repo", "noelle-silva/sample-cli"]));
+    assert!(logged_args
+        .windows(2)
+        .any(|w| w == ["--tag-template", "{id}-v{version}"]));
     assert!(logged_args.windows(2).any(|w| w == ["--id", "sample-cli"]));
     assert!(logged_args.windows(2).any(|w| w == ["--version", pkg_ver]));
+    assert!(logged_args
+        .windows(2)
+        .any(|w| w == ["--index-repo", "noelle-silva/eucli-cli-release"]));
+    assert!(logged_args
+        .windows(2)
+        .any(|w| w == ["--index-branch", "main"]));
+    assert!(logged_args
+        .windows(2)
+        .any(|w| w == ["--index-mode", "aggregate-array"]));
+    assert!(logged_args
+        .windows(2)
+        .any(|w| w == ["--index-file", "catalog.json"]));
+    assert!(logged_args
+        .windows(2)
+        .any(|w| w == ["--array-field", "tools"]));
+    assert!(logged_args.windows(2).any(|w| w == ["--id-field", "id"]));
+    assert!(logged_args
+        .windows(2)
+        .any(|w| w == ["--version-field", "version"]));
+    assert!(logged_args.windows(2).any(|w| w == ["--sort-by", "id"]));
+    assert!(logged_args
+        .windows(2)
+        .any(|w| w == ["--timestamp-field", "generatedAt"]));
+    assert!(logged_args.iter().any(|a| a == "--require-existing-index"));
+    assert!(logged_args
+        .windows(2)
+        .any(|w| w == ["--history-field", "versions"]));
     assert!(logged_args.iter().any(|a| a == "--dry-run"));
     assert!(logged_args.iter().any(|a| a == "--force"));
+    assert!(logged_args.iter().any(|a| a == "--json"));
 
     // Verify all 3 assets were passed in canonical order (archive, exe, SHA256SUMS.txt).
     let asset_args: Vec<&str> = logged_args
@@ -505,10 +570,119 @@ fn publish_aborts_before_calling_eucli_release_when_version_probe_mismatches() {
 }
 
 #[test]
+fn publish_supports_explicit_release_repo_and_rejects_missing_git_origin() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("cfg").join("config.toml");
+    let pkg_ver = env!("CARGO_PKG_VERSION");
+    let (repo_dir, built_exe) = setup_real_versioned_repo(dir.path(), pkg_ver);
+
+    let release_log = dir.path().join("release.args.log");
+    let mock_release = write_mock_release_shim(
+        dir.path(),
+        "mock-release-override",
+        &release_log,
+        None,
+        &format!(r#"{{"id":"sample-cli","version":"{pkg_ver}","dryRun":true}}"#),
+        0,
+    );
+
+    assert!(Command::new(protocol_bin())
+        .args([
+            "--config",
+            &path_str(&cfg),
+            "config",
+            "set",
+            "--eucli-release-bin",
+            &path_str(&mock_release),
+        ])
+        .status()
+        .unwrap()
+        .success());
+
+    assert!(Command::new(protocol_bin())
+        .args([
+            "--config",
+            &path_str(&cfg),
+            "pack",
+            "--repo-dir",
+            &path_str(&repo_dir),
+            "--platform",
+            host_platform_name(),
+            "--input",
+            &path_str(&built_exe),
+        ])
+        .status()
+        .unwrap()
+        .success());
+
+    // Without git origin and without --release-repo -> fails fast before calling eucli-release.
+    let missing_origin_out = Command::new(protocol_bin())
+        .args([
+            "--config",
+            &path_str(&cfg),
+            "publish",
+            "--repo-dir",
+            &path_str(&repo_dir),
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing_origin_out.status.success());
+    let stderr = String::from_utf8_lossy(&missing_origin_out.stderr);
+    assert!(stderr.contains("git origin"), "{stderr}");
+    assert!(!release_log.exists());
+
+    // With explicit --release-repo and index overrides -> succeeds and forwards exact values.
+    let override_out = Command::new(protocol_bin())
+        .args([
+            "--config",
+            &path_str(&cfg),
+            "--index-repo",
+            "custom-org/custom-index",
+            "--index-branch",
+            "dev",
+            "--index-file",
+            "channels/cli.json",
+            "publish",
+            "--repo-dir",
+            &path_str(&repo_dir),
+            "--release-repo",
+            "git@github.com:custom-org/sample-cli.git",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        override_out.status.success(),
+        "publish with override failed: {}",
+        String::from_utf8_lossy(&override_out.stderr)
+    );
+    let logged_args: Vec<String> = fs::read_to_string(&release_log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert!(logged_args
+        .windows(2)
+        .any(|w| w == ["--release-repo", "custom-org/sample-cli"]));
+    assert!(logged_args
+        .windows(2)
+        .any(|w| w == ["--index-repo", "custom-org/custom-index"]));
+    assert!(logged_args
+        .windows(2)
+        .any(|w| w == ["--index-branch", "dev"]));
+    assert!(logged_args
+        .windows(2)
+        .any(|w| w == ["--index-file", "channels/cli.json"]));
+}
+
+#[test]
 fn publish_build_runs_cleanup_even_when_release_fails_and_supports_manifest_override() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = dir.path().join("cfg").join("config.toml");
     let (repo_dir, built_exe) = setup_real_versioned_repo(dir.path(), env!("CARGO_PKG_VERSION"));
+    init_git_origin(&repo_dir, "git@github.com:noelle-silva/sample-cli.git");
 
     // Move manifest to a custom path to test `--manifest` for multi-product repos.
     let custom_manifest_dir = repo_dir.join("cli-meta");
@@ -665,9 +839,23 @@ fn unpublish_delegates_to_eucli_release() {
     assert_eq!(
         logged,
         vec![
-            "--target",
-            "eucli-cli",
             "unpublish",
+            "--index-repo",
+            "noelle-silva/eucli-cli-release",
+            "--index-branch",
+            "main",
+            "--index-mode",
+            "aggregate-array",
+            "--index-file",
+            "catalog.json",
+            "--array-field",
+            "tools",
+            "--id-field",
+            "id",
+            "--version-field",
+            "version",
+            "--timestamp-field",
+            "generatedAt",
             "--id",
             "eucli-cf",
             "--dry-run",
@@ -709,6 +897,10 @@ fn pack_verify_and_publish_three_platform_bundle() {
     let cfg = dir.path().join("cfg").join("config.toml");
     let pkg_ver = env!("CARGO_PKG_VERSION");
     let (repo_dir, host_exe) = setup_real_versioned_repo(dir.path(), pkg_ver);
+    init_git_origin(
+        &repo_dir,
+        "ssh://git@github.com/noelle-silva/sample-cli.git",
+    );
 
     let built_dir = dir.path().join("multi-built");
     fs::create_dir_all(&built_dir).unwrap();
@@ -825,6 +1017,9 @@ fn pack_verify_and_publish_three_platform_bundle() {
         .lines()
         .map(str::to_string)
         .collect();
+    assert!(logged_args
+        .windows(2)
+        .any(|w| w == ["--release-repo", "noelle-silva/sample-cli"]));
     let asset_args: Vec<&str> = logged_args
         .windows(2)
         .filter(|w| w[0] == "--asset")

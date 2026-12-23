@@ -8,14 +8,30 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::common::{normalize_relative_path, validate_github_owner_repo};
 use crate::error::{CliReleaseError, Result};
+
+/// Default GitHub repository hosting the `eucli-cli` channel index.
+pub const DEFAULT_INDEX_REPO: &str = "noelle-silva/eucli-cli-release";
+
+/// Default branch in the channel index repository.
+pub const DEFAULT_INDEX_BRANCH: &str = "main";
+
+/// Default relative path to the channel index JSON file.
+pub const DEFAULT_INDEX_FILE: &str = "catalog.json";
 
 /// Portable configuration shared by every subcommand.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CliConfig {
-    /// Default release target passed to `eucli-release`.
-    #[serde(default = "default_target")]
-    pub default_target: String,
+    /// Default channel index GitHub repository (`owner/repo`).
+    #[serde(default = "default_index_repo")]
+    pub index_repo: String,
+    /// Default branch in the channel index repository.
+    #[serde(default = "default_index_branch")]
+    pub index_branch: String,
+    /// Default relative path to the index file inside the channel index repository.
+    #[serde(default = "default_index_file")]
+    pub index_file: String,
     /// Optional explicit `eucli-release` executable path or name.
     #[serde(default)]
     pub eucli_release_bin: Option<String>,
@@ -31,7 +47,9 @@ pub struct CliConfig {
 impl Default for CliConfig {
     fn default() -> Self {
         Self {
-            default_target: default_target(),
+            index_repo: default_index_repo(),
+            index_branch: default_index_branch(),
+            index_file: default_index_file(),
             eucli_release_bin: None,
             eucli_run_bin: None,
             cli_out_dir: None,
@@ -39,8 +57,16 @@ impl Default for CliConfig {
     }
 }
 
-fn default_target() -> String {
-    "eucli-cli".to_string()
+fn default_index_repo() -> String {
+    DEFAULT_INDEX_REPO.to_string()
+}
+
+fn default_index_branch() -> String {
+    DEFAULT_INDEX_BRANCH.to_string()
+}
+
+fn default_index_file() -> String {
+    DEFAULT_INDEX_FILE.to_string()
 }
 
 /// Resolve the config file path: explicit flag first, otherwise next to the exe.
@@ -85,12 +111,27 @@ pub fn save_config(path: &Path, config: &CliConfig) -> Result<()> {
     })
 }
 
-fn validate(config: &CliConfig) -> Result<()> {
-    if config.default_target.trim().is_empty() {
+/// Validate channel index settings (`index_repo`, `index_branch`, `index_file`).
+pub fn validate_index_settings(
+    index_repo: &str,
+    index_branch: &str,
+    index_file: &str,
+) -> Result<(String, String, String)> {
+    let repo = validate_github_owner_repo(index_repo, "配置项 index_repo")
+        .map_err(|error| CliReleaseError::Config(error.to_string()))?;
+    let branch = index_branch.trim();
+    if branch.is_empty() || branch.chars().any(char::is_whitespace) {
         return Err(CliReleaseError::Config(
-            "配置项 default_target 不能为空".to_string(),
+            "配置项 index_branch 不能为空且不能包含空白字符".to_string(),
         ));
     }
+    let file = normalize_relative_path(index_file, "配置项 index_file")
+        .map_err(|error| CliReleaseError::Config(error.to_string()))?;
+    Ok((repo, branch.to_string(), file))
+}
+
+fn validate(config: &CliConfig) -> Result<()> {
+    validate_index_settings(&config.index_repo, &config.index_branch, &config.index_file)?;
     Ok(())
 }
 
@@ -137,7 +178,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = load_config(&dir.path().join("config.toml")).unwrap();
         assert_eq!(config, CliConfig::default());
-        assert_eq!(config.default_target, "eucli-cli");
+        assert_eq!(config.index_repo, DEFAULT_INDEX_REPO);
+        assert_eq!(config.index_branch, DEFAULT_INDEX_BRANCH);
+        assert_eq!(config.index_file, DEFAULT_INDEX_FILE);
         assert!(config.eucli_release_bin.is_none());
         assert!(config.eucli_run_bin.is_none());
         assert!(config.cli_out_dir.is_none());
@@ -148,7 +191,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested").join("config.toml");
         let config = CliConfig {
-            default_target: "staging-cli".to_string(),
+            index_repo: "custom-org/custom-index".to_string(),
+            index_branch: "staging".to_string(),
+            index_file: "channels/cli.json".to_string(),
             eucli_release_bin: Some("C:/tools/eucli-release.cmd".to_string()),
             eucli_run_bin: Some("eucli-run".to_string()),
             cli_out_dir: Some("cli-bundles".to_string()),
@@ -191,15 +236,54 @@ mod tests {
     }
 
     #[test]
-    fn empty_default_target_is_rejected() {
+    fn invalid_index_settings_are_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        let config = CliConfig {
-            default_target: "   ".to_string(),
+
+        let bad_repo = CliConfig {
+            index_repo: "not-a-repo".to_string(),
             ..CliConfig::default()
         };
-        let error = save_config(&path, &config).unwrap_err();
-        assert!(matches!(error, CliReleaseError::Config(_)));
+        assert!(matches!(
+            save_config(&path, &bad_repo).unwrap_err(),
+            CliReleaseError::Config(_)
+        ));
         assert!(!path.exists());
+
+        let url_repo = CliConfig {
+            index_repo: "https://github.com/noelle-silva/eucli-cli-release".to_string(),
+            ..CliConfig::default()
+        };
+        assert!(matches!(
+            save_config(&path, &url_repo).unwrap_err(),
+            CliReleaseError::Config(_)
+        ));
+
+        let bad_branch = CliConfig {
+            index_branch: "   ".to_string(),
+            ..CliConfig::default()
+        };
+        assert!(matches!(
+            save_config(&path, &bad_branch).unwrap_err(),
+            CliReleaseError::Config(_)
+        ));
+
+        let bad_file_abs = CliConfig {
+            index_file: "/catalog.json".to_string(),
+            ..CliConfig::default()
+        };
+        assert!(matches!(
+            save_config(&path, &bad_file_abs).unwrap_err(),
+            CliReleaseError::Config(_)
+        ));
+
+        let bad_file_traversal = CliConfig {
+            index_file: "../catalog.json".to_string(),
+            ..CliConfig::default()
+        };
+        assert!(matches!(
+            save_config(&path, &bad_file_traversal).unwrap_err(),
+            CliReleaseError::Config(_)
+        ));
     }
 }

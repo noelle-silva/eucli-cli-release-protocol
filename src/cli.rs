@@ -67,12 +67,15 @@ struct GlobalArgs {
     /// 显式指定便携配置路径（默认取可执行文件同目录的 config.toml）
     #[arg(long, global = true, value_name = "PATH")]
     config: Option<PathBuf>,
-    /// 覆盖配置中的发布目标名（默认 eucli-cli）
-    #[arg(long, global = true, value_name = "NAME")]
-    target: Option<String>,
-    /// 透传给 eucli-release 的 --config 路径
-    #[arg(long = "eucli-release-config", global = true, value_name = "PATH")]
-    eucli_release_config: Option<PathBuf>,
+    /// 覆盖通道索引仓库（owner/repo，默认 noelle-silva/eucli-cli-release；在 config set 中用于写入配置）
+    #[arg(long = "index-repo", global = true, value_name = "OWNER/REPO")]
+    index_repo: Option<String>,
+    /// 覆盖通道索引分支（默认 main；在 config set 中用于写入配置）
+    #[arg(long = "index-branch", global = true, value_name = "BRANCH")]
+    index_branch: Option<String>,
+    /// 覆盖通道索引文件相对路径（默认 catalog.json；在 config set 中用于写入配置）
+    #[arg(long = "index-file", global = true, value_name = "PATH")]
+    index_file: Option<String>,
     /// 透传给 eucli-run 的 --registry 路径
     #[arg(long = "eucli-run-registry", global = true, value_name = "PATH")]
     eucli_run_registry: Option<PathBuf>,
@@ -120,9 +123,6 @@ struct ConfigShowArgs {
 
 #[derive(Debug, Args)]
 struct ConfigSetArgs {
-    /// 设置 default_target
-    #[arg(long, value_name = "NAME")]
-    default_target: Option<String>,
     /// 设置 eucli-release 可执行文件（传空字符串清除）
     #[arg(long = "eucli-release-bin", value_name = "PATH")]
     eucli_release_bin: Option<String>,
@@ -204,6 +204,9 @@ struct VerifyArgs {
 struct PublishArgs {
     #[command(flatten)]
     source: RepoSourceArgs,
+    /// 覆盖上传 GitHub Release 的目标仓库（owner/repo 或 GitHub 地址；省略时自动从源码仓库 git origin 解析）
+    #[arg(long = "release-repo", value_name = "OWNER/REPO")]
+    release_repo: Option<String>,
     /// 待发布的标准三件套目录（默认取外部输出目录 <out_root>/<id>/v<version>）
     #[arg(long = "bundle-dir", value_name = "DIR")]
     bundle_dir: Option<PathBuf>,
@@ -271,8 +274,9 @@ struct UnpublishArgs {
 struct Session {
     config_path: PathBuf,
     config: CliConfig,
-    target: String,
-    eucli_release_config: Option<PathBuf>,
+    index_repo: String,
+    index_branch: String,
+    index_file: String,
     eucli_run_registry: Option<PathBuf>,
 }
 
@@ -280,15 +284,20 @@ impl Session {
     fn load(global: &GlobalArgs) -> Result<Self> {
         let config_path = config::resolve_config_path(global.config.as_deref())?;
         let config = config::load_config(&config_path)?;
-        let target = global
-            .target
-            .clone()
-            .unwrap_or_else(|| config.default_target.clone());
+        let raw_index_repo = global.index_repo.as_deref().unwrap_or(&config.index_repo);
+        let raw_index_branch = global
+            .index_branch
+            .as_deref()
+            .unwrap_or(&config.index_branch);
+        let raw_index_file = global.index_file.as_deref().unwrap_or(&config.index_file);
+        let (index_repo, index_branch, index_file) =
+            config::validate_index_settings(raw_index_repo, raw_index_branch, raw_index_file)?;
         Ok(Self {
             config_path,
             config,
-            target,
-            eucli_release_config: global.eucli_release_config.clone(),
+            index_repo,
+            index_branch,
+            index_file,
             eucli_run_registry: global.eucli_run_registry.clone(),
         })
     }
@@ -327,7 +336,7 @@ impl Session {
 fn dispatch(cli: Cli) -> Result<i32> {
     let session = Session::load(&cli.global)?;
     match cli.command {
-        Command::Config(action) => run_config(&session, action),
+        Command::Config(action) => run_config(&session, &cli.global, action),
         Command::Pack(args) => run_pack(&session, &args),
         Command::Verify(args) => run_verify(&session, &args),
         Command::Publish(args) => run_publish(&session, &args),
@@ -335,7 +344,7 @@ fn dispatch(cli: Cli) -> Result<i32> {
     }
 }
 
-fn run_config(session: &Session, action: ConfigAction) -> Result<i32> {
+fn run_config(session: &Session, global: &GlobalArgs, action: ConfigAction) -> Result<i32> {
     match action {
         ConfigAction::Show(args) => {
             if args.json {
@@ -346,7 +355,9 @@ fn run_config(session: &Session, action: ConfigAction) -> Result<i32> {
             } else {
                 let mut out = String::new();
                 let _ = writeln!(out, "配置文件：{}", session.config_path.display());
-                let _ = writeln!(out, "default_target：{}", session.config.default_target);
+                let _ = writeln!(out, "index_repo：{}", session.config.index_repo);
+                let _ = writeln!(out, "index_branch：{}", session.config.index_branch);
+                let _ = writeln!(out, "index_file：{}", session.config.index_file);
                 let _ = writeln!(
                     out,
                     "eucli_release_bin：{}",
@@ -368,8 +379,14 @@ fn run_config(session: &Session, action: ConfigAction) -> Result<i32> {
         }
         ConfigAction::Set(args) => {
             let mut config = session.config.clone();
-            if let Some(value) = &args.default_target {
-                config.default_target = value.trim().to_string();
+            if global.index_repo.is_some() {
+                config.index_repo = session.index_repo.clone();
+            }
+            if global.index_branch.is_some() {
+                config.index_branch = session.index_branch.clone();
+            }
+            if global.index_file.is_some() {
+                config.index_file = session.index_file.clone();
             }
             if let Some(value) = &args.eucli_release_bin {
                 config.eucli_release_bin = optional_trimmed(value);
@@ -615,13 +632,20 @@ fn publish_cli_bundle(
         },
     )?;
 
+    let release_repo = match args.release_repo.as_deref() {
+        Some(raw) => common::parse_github_owner_repo(raw)?,
+        None => common::resolve_git_origin_repo(repo_dir)?,
+    };
+
     let entry = catalog::build_cli_catalog_entry(facts);
     let entry_file = write_entry_temp_file(&entry)?;
 
     let request = ReleasePublishRequest {
         release_bin: session.release_bin(),
-        release_config: session.eucli_release_config.clone(),
-        target: session.target.clone(),
+        release_repo: release_repo.clone(),
+        index_repo: session.index_repo.clone(),
+        index_branch: session.index_branch.clone(),
+        index_file: session.index_file.clone(),
         id: facts.id.clone(),
         version: verified.version.clone(),
         name: format!("{} v{}", facts.name, verified.version),
@@ -646,8 +670,13 @@ fn publish_cli_bundle(
         };
         let _ = writeln!(
             out,
-            "{verb}：{} v{} → {}",
-            facts.id, verified.version, session.target
+            "{verb}：{} v{} → {}（索引：{}:{}@{}）",
+            facts.id,
+            verified.version,
+            release_repo,
+            session.index_repo,
+            session.index_file,
+            session.index_branch
         );
         let _ = writeln!(out, "产物目录：{}", verified.bundle_dir.display());
         for item in &verified.platforms {
@@ -702,8 +731,9 @@ fn run_unpublish(session: &Session, args: &UnpublishArgs) -> Result<i32> {
     let cli_id = resolve_unpublish_id(session, args)?;
     let request = ReleaseUnpublishRequest {
         release_bin: session.release_bin(),
-        release_config: session.eucli_release_config.clone(),
-        target: session.target.clone(),
+        index_repo: session.index_repo.clone(),
+        index_branch: session.index_branch.clone(),
+        index_file: session.index_file.clone(),
         id: cli_id.clone(),
         dry_run: args.dry_run,
     };
@@ -716,7 +746,10 @@ fn run_unpublish(session: &Session, args: &UnpublishArgs) -> Result<i32> {
         } else {
             "下架完成"
         };
-        print_text(&format!("{verb}：{cli_id} ← {}", session.target))?;
+        print_text(&format!(
+            "{verb}：{cli_id} ← {}（{}@{}）",
+            session.index_repo, session.index_file, session.index_branch
+        ))?;
     }
     Ok(0)
 }
@@ -769,4 +802,85 @@ fn print_json<T: serde::Serialize>(value: &T) -> Result<()> {
 fn print_text(text: &str) -> Result<()> {
     let mut stdout = std::io::stdout().lock();
     writeln!(stdout, "{text}").map_err(|error| CliReleaseError::io("写入标准输出失败", error))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn clap_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn parses_index_overrides_on_config_set_and_publish() {
+        let cli = Cli::try_parse_from([
+            "eucli-cli-release-protocol",
+            "config",
+            "set",
+            "--index-repo",
+            "acme/index",
+            "--index-branch",
+            "dev",
+            "--index-file",
+            "cli/catalog.json",
+            "--cli-out-dir",
+            "bundles",
+        ])
+        .unwrap();
+        assert_eq!(cli.global.index_repo.as_deref(), Some("acme/index"));
+        assert_eq!(cli.global.index_branch.as_deref(), Some("dev"));
+        assert_eq!(cli.global.index_file.as_deref(), Some("cli/catalog.json"));
+
+        let cli = Cli::try_parse_from([
+            "eucli-cli-release-protocol",
+            "--index-repo",
+            "acme/index",
+            "publish",
+            "--repo-dir",
+            "demo",
+            "--release-repo",
+            "acme/tool",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert_eq!(cli.global.index_repo.as_deref(), Some("acme/index"));
+        match cli.command {
+            Command::Publish(args) => {
+                assert_eq!(args.release_repo.as_deref(), Some("acme/tool"));
+                assert!(args.dry_run);
+            }
+            other => panic!("expected Publish, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_removed_target_and_eucli_release_config_flags() {
+        assert!(Cli::try_parse_from([
+            "eucli-cli-release-protocol",
+            "--target",
+            "eucli-cli",
+            "config",
+            "show",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "eucli-cli-release-protocol",
+            "--eucli-release-config",
+            "release.toml",
+            "config",
+            "show",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "eucli-cli-release-protocol",
+            "config",
+            "set",
+            "--default-target",
+            "eucli-cli",
+        ])
+        .is_err());
+    }
 }
